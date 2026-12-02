@@ -142,7 +142,7 @@ export function refusal(f: RedeemFacts, a: { amount: bigint; backend: Backend; w
   if (f.assetStatus && f.assetStatus !== 'Liquid') return `This account’s ${a.symbol} is ${f.assetStatus.toLowerCase()}, so it cannot move.`;
   if (a.amount <= 0n) return 'Nothing to redeem.';
   if (a.amount < f.bounds.redeemMinimum) return `The route’s redemption minimum is ${fmt(f.bounds.redeemMinimum)}.`;
-  if (a.amount > f.balance) return `This account holds ${fmt(f.balance)}.`;
+  if (a.amount > f.balance) return `Your account has ${fmt(f.balance)}. Add ${a.symbol} to redeem more.`;
   if (a.whole && a.amount !== f.balance) return `The balance moved since the review (it is now ${fmt(f.balance)}); review it again.`;
   return undefined;
 }
