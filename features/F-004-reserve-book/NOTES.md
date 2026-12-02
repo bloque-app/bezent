@@ -58,10 +58,11 @@ migration `0032_reserve_check_verification`, decisions 15 to 19.
    while the pause stands (`reserve-divergence` in the event log, which no requester reads, and the `Pager`).
    Lifting the pause is the operator's (delete the row).
 9. **REQ-BK-10 alert level.** The spec asks for an alert *before* the floor is reached but declares no level. The
-   asset gains `surplus_floor` and `surplus_alert` (above it); the alert fires below `surplus_alert`, a second one
+   asset gains `surplus_floor` and `surplus_alert` (at or above it); the alert fires below `surplus_alert`, a second one
    below the floor. Ruled at plan level (DEC-16, 2026-10-14: each asset declares its alert level beside its floor).
    A floor or alert level left NULL alerts (`surplus-levels-undeclared`, review S6); the check then reads a NULL
    floor as zero and a NULL alert level as the floor.
+   The alert level may equal the floor (migration 0151, `d-busdc-surplus-levels-2`, ruled by @pandres95: bUSDC declares 0 and 0), and then the alert fires below the floor only.
 10. **REQ-BE-6.** A reversal is an attesting party's report (reference `party:report`): surplus debited, the
     position's reserve credited. While a reversal is unrestored and the surplus right after it was below the floor,
     the core's gate holds new deposits of that asset in `CND-Paused` (refund mints, which complete work in flight,
