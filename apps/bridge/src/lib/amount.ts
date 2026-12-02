@@ -42,6 +42,6 @@ export function checkAmount(units: bigint, b: Bounds, balance?: bigint): { ok: t
   const f = (u: bigint) => `${formatAmount(u, b.decimals)} ${b.symbol}`;
   if (units < b.minimum) return { ok: false, reason: `The minimum deposit is ${f(b.minimum)}.` };
   if (units > b.maximum) return { ok: false, reason: `The maximum deposit is ${f(b.maximum)}; deposit more in several transactions.` };
-  if (balance !== undefined && units > balance) return { ok: false, reason: `This account holds ${f(balance)}.` };
+  if (balance !== undefined && units > balance) return { ok: false, reason: `Your wallet has ${f(balance)}. Add ${b.symbol} to deposit more.` };
   return { ok: true };
 }
