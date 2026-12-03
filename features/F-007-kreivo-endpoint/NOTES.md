@@ -85,8 +85,8 @@ plan, not a ruling; the ones marked **for review** are where the plan could be r
     order. Stated plainly: one unknown transaction holds every later one for up to its era (64 blocks, about six
     and a half minutes), since nonces are consecutive. `REQ-EO-4`'s SHOULD is met only within that bound; more
     lanes would need more delivery keys, which the contract's single delivery role does not allow.
-12. **Light client only**: subxt 0.44 over smoldot-light 2.1 from aledgent's fork (`[patch.crates-io]`,
-    aledgent#121), behind the default feature `light-client`. No RPC fallback was added. Every test runs against
+12. **Light client only**: subxt 0.44 over smoldot-light 5.0 and smoldot 7.0 from crates.io (the fork this
+    started on, `[patch.crates-io]`, aledgent#121, was dropped once smoldot#3395 was released; bezent#149), behind the default feature `light-client`. No RPC fallback was added. Every test runs against
     `chain::fake::FakeChain`; nothing reaches a network. The pinned chain spec is Kreivo's light spec, copied
     from aledgent's canary; the relay chain's spec is a deployment file (`relay_chain_spec`), not committed.
     *Superseded for history by item 32 (issue #49): old state comes from archive nodes, verified.*
