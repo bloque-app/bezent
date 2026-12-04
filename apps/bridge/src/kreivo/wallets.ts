@@ -52,8 +52,9 @@ const injected = (): InjectedWeb3 => ((globalThis as { injectedWeb3?: InjectedWe
 /** The extensions that announced themselves. */
 export const kreivoWalletNames = (): string[] => Object.keys(injected());
 
-/** Accounts the app can sign with: Substrate keys (not Ethereum ones), and not bound to another chain. */
-const usable = (a: InjectedAccount, genesis: Hex) =>
+/** Accounts the app can sign with: Substrate keys (not Ethereum ones), and not bound to another chain. With no
+ * genesis hash known (Kreivo not reached yet), an account bound to any chain is not one the page can vouch for. */
+export const usable = (a: { type?: string; genesisHash?: string | null }, genesis: string | undefined): boolean =>
   (a.type === undefined || a.type === 'sr25519' || a.type === 'ed25519' || a.type === 'ecdsa') && (!a.genesisHash || a.genesisHash === genesis);
 
 /** Enables extension `name` for the page and lists its usable accounts, each with a signer. */
