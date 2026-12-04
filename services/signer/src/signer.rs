@@ -201,6 +201,15 @@ pub enum Refusal {
     /// work, held until the pause is lifted (`REQ-GV-1`, `INV-15`; amendment 0022, A1b). The
     /// endpoint keeps the intent and asks again.
     Paused,
+    /// A payout's or a mint's bytes answer the order but would pay more in fees, gas or tips than
+    /// the network's ceilings allow (GHSA-4m53-4h57-cq3m), as a cancel past
+    /// `cancel_max_fee_per_gas` is refused: nothing is signed.
+    OverCeiling {
+        /// The network.
+        network: String,
+        /// Which ceiling, and by how much.
+        why: String,
+    },
 }
 
 impl Refusal {
@@ -226,6 +235,7 @@ impl Refusal {
             Self::NotADelivery { .. } => "INV-9",
             Self::NonceInUse { .. } => "REQ-EO-4",
             Self::Paused => "REQ-GV-1",
+            Self::OverCeiling { .. } => "REQ-AR-3",
         }
     }
 }
@@ -329,6 +339,11 @@ impl fmt::Display for Refusal {
                 f,
                 "{spec} (INV-15, amendment 0022 A1b): a pause covers the route and the attempt has \
                  no recorded signature, so it is new work; it is signed once the pause is lifted"
+            ),
+            Self::OverCeiling { network, why } => write!(
+                f,
+                "{spec} (INV-9): the transaction's fees, gas or tip are past network {network}'s \
+                 ceilings: {why}"
             ),
         }
     }
@@ -1102,6 +1117,15 @@ impl<B: SigningEngine> Signer<B> {
                 if Some(p.reference) != reference {
                     return mismatch("the reference is not the order's");
                 }
+                // GHSA-4m53-4h57-cq3m: bytes that answer the order may still spend the delivery
+                // key's native balance on fees; they are bounded by the network's ceilings, as a
+                // cancel's are by `cancel_max_fee_per_gas`.
+                if let Some(why) = network.ceilings.evm_excess(&tx) {
+                    return Ok(Answer::Hold(Refusal::OverCeiling {
+                        network: intent.network.clone(),
+                        why,
+                    }));
+                }
                 Ok(Answer::Answers(Checked {
                     amount: p.amount,
                     asset: Some(asset),
@@ -1184,6 +1208,15 @@ impl<B: SigningEngine> Signer<B> {
                     }
                     _ => return mismatch("the call is another message than the order's"),
                 };
+                // GHSA-4m53-4h57-cq3m: the tip, the weight and the storage deposit limit are
+                // bounded by the network's ceilings, so bytes that answer the order cannot spend
+                // the delivery account's native balance past them.
+                if let Some(why) = network.ceilings.kreivo_excess(&tx) {
+                    return Ok(Answer::Hold(Refusal::OverCeiling {
+                        network: intent.network.clone(),
+                        why,
+                    }));
+                }
                 Ok(Answer::Answers(checked))
             }
             _ => Ok(Answer::Hold(Refusal::NotADelivery {

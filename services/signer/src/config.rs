@@ -14,9 +14,12 @@
 //!   "callers": [{ "name": "core", "uid": 1001, "token_sha256": ["<64 hex>"] }],
 //!   "networks": [
 //!     { "id": "kreivo-local", "environment": "test", "issuing": true, "contract_account": "0x…",
-//!       "genesis": "0x…" },
+//!       "genesis": "0x…", "max_tip": "0", "max_ref_time": 250000000000,
+//!       "max_proof_size": 2097152, "max_storage_deposit_limit": "1000000000000" },
 //!     { "id": "polygon-amoy", "environment": "test", "chain_id": 80002,
 //!       "cancel_max_fee_per_gas": "3000000000000",
+//!       "max_fee_per_gas": "3000000000000", "max_priority_fee_per_gas": "3000000000000",
+//!       "max_gas": 500000,
 //!       "delivery": { "roles": "0x…", "multisend": "0x…", "emitter": "0x…",
 //!                     "role": "bezent.delivery" } }
 //!   ],
@@ -45,6 +48,17 @@
 //! component's `contract_account`; an EVM network whose key signs `payout` declares the vault's
 //! `delivery` contracts (the Roles modifier, MultiSendCallOnly, the reference emitter, and the
 //! delivery role's name), as F-008 deployed them.
+//!
+//! What a payout or a mint may cost is bounded per network too (GHSA-4m53-4h57-cq3m): bytes that
+//! answer the order are still refused when they would spend the delivery key's native balance past
+//! the network's ceilings. An EVM network whose key signs `payout` bounds `max_fee_per_gas` and
+//! `max_priority_fee_per_gas` (wei, decimal strings) and `max_gas`; the issuing network whose key
+//! signs `mint` or `refund-mint` bounds `max_tip` and `max_storage_deposit_limit` (planck, decimal
+//! strings) and the weight, `max_ref_time` (picoseconds) and `max_proof_size` (bytes); a call with
+//! no storage deposit limit is refused. A test network that leaves one out takes its default (the
+//! `DEFAULT_MAX_*` constants: never tighter than what the endpoints' own configurations allow
+//! today); a production network must declare every one its key's purposes need, or the signer
+//! refuses to start.
 //!
 //! The statement key (`REQ-PR-1`; PLAN `DEC-16`, 2026-10-14; issue #42) is named apart, by
 //! `"statement_key": "<key id>"`: an ed25519 key that signs intents of purpose `statement` and
@@ -258,6 +272,41 @@ pub struct Network {
     /// decimal string.
     #[serde(default)]
     pub cancel_max_fee_per_gas: Option<String>,
+    /// On an EVM network whose key signs `payout`: the most a payout pays per gas
+    /// (`maxFeePerGas`), in wei, a decimal string. Left out on a test network,
+    /// [`DEFAULT_MAX_FEE_PER_GAS`]; on a production network the signer refuses to start without it.
+    #[serde(default)]
+    pub max_fee_per_gas: Option<String>,
+    /// On an EVM network whose key signs `payout`: the most priority fee a payout offers per gas
+    /// (`maxPriorityFeePerGas`), in wei, a decimal string. Left out on a test network,
+    /// [`DEFAULT_MAX_PRIORITY_FEE_PER_GAS`]; required on a production network.
+    #[serde(default)]
+    pub max_priority_fee_per_gas: Option<String>,
+    /// On an EVM network whose key signs `payout`: the highest gas limit a payout may carry. Left
+    /// out on a test network, [`DEFAULT_MAX_GAS`]; required on a production network.
+    #[serde(default)]
+    pub max_gas: Option<u64>,
+    /// On the issuing network whose key signs `mint` or `refund-mint`: the most tip a transaction
+    /// may offer, in the native token's smallest unit, a decimal string. Left out on a test
+    /// network, [`DEFAULT_MAX_TIP`]; required on a production network.
+    #[serde(default)]
+    pub max_tip: Option<String>,
+    /// On the issuing network whose key signs `mint` or `refund-mint`: the highest `ref_time` of a
+    /// contract call's gas limit (weight), in picoseconds. Left out on a test network,
+    /// [`DEFAULT_MAX_REF_TIME`]; required on a production network.
+    #[serde(default)]
+    pub max_ref_time: Option<u64>,
+    /// On the issuing network whose key signs `mint` or `refund-mint`: the highest `proof_size` of a
+    /// contract call's gas limit (weight), in bytes. Left out on a test network,
+    /// [`DEFAULT_MAX_PROOF_SIZE`]; required on a production network.
+    #[serde(default)]
+    pub max_proof_size: Option<u64>,
+    /// On the issuing network whose key signs `mint` or `refund-mint`: the highest storage deposit
+    /// limit a contract call may carry, in the native token's smallest unit, a decimal string. A
+    /// call with no limit is refused. Left out on a test network,
+    /// [`DEFAULT_MAX_STORAGE_DEPOSIT_LIMIT`]; required on a production network.
+    #[serde(default)]
+    pub max_storage_deposit_limit: Option<String>,
     /// On the issuing network whose key signs `mint` or `refund-mint`: its genesis hash, `0x` hex,
     /// which every transaction the signer signs for it must carry (audit must-fix 2).
     #[serde(default)]
@@ -429,6 +478,10 @@ pub struct NetworkPolicy {
     pub chain_id: Option<u64>,
     /// The most a cancel pays per gas, in wei, if this network's key signs cancels.
     pub cancel_max_fee_per_gas: Option<u128>,
+    /// The ceilings on what a payout or a mint may cost (GHSA-4m53-4h57-cq3m): declared, or on a
+    /// test network the defaults. A ceiling left out of a production network's declaration is
+    /// `None`, and the signer refuses to start if that network's key signs a payout or a mint.
+    pub ceilings: Ceilings,
     /// The issuing network's genesis hash, if declared.
     pub genesis: Option<[u8; 32]>,
     /// The vault's contracts, on an EVM network that pays out.
@@ -440,6 +493,146 @@ impl NetworkPolicy {
     /// a Kreivo key elsewhere (PR #39 second review MF1).
     pub fn takes(&self, scheme: Scheme) -> bool {
         (scheme == Scheme::Secp256k1Evm) == self.chain_id.is_some()
+    }
+}
+
+/// The default `max_fee_per_gas` on a test network, in wei: 3000 gwei, the highest
+/// `gas.max_fee_per_gas` any EVM endpoint configuration in this repository declares (Polygon
+/// Amoy's and the endpoint's fixture), so no payout an endpoint prepares today is refused.
+pub const DEFAULT_MAX_FEE_PER_GAS: u128 = 3_000_000_000_000;
+/// The default `max_priority_fee_per_gas` on a test network, in wei: the max fee's default. The
+/// EVM endpoint does not cap the priority fee apart from the max fee, which bounds it.
+pub const DEFAULT_MAX_PRIORITY_FEE_PER_GAS: u128 = DEFAULT_MAX_FEE_PER_GAS;
+/// The default `max_gas` on a test network: 500 000, the highest `gas.max_gas` any EVM endpoint
+/// configuration in this repository declares.
+pub const DEFAULT_MAX_GAS: u64 = 500_000;
+/// The default `max_tip` on a test network: none. The Kreivo endpoint never offers a tip, and
+/// refuses a payload that carries one (`Submitter::check_payload`).
+pub const DEFAULT_MAX_TIP: u128 = 0;
+/// The default `max_ref_time` on a test network, in picoseconds: a quarter of a second. The Kreivo
+/// endpoint takes its dry run's weight plus a fifth (`LIMIT_MARGIN`), which for a mint or a refund
+/// mint is in the low billions; this leaves two orders of magnitude, below a block's.
+pub const DEFAULT_MAX_REF_TIME: u64 = 250_000_000_000;
+/// The default `max_proof_size` on a test network, in bytes: 2 MiB, again far above a mint's dry
+/// run plus its margin (a hundred kilobytes or so), and below a block's proof.
+pub const DEFAULT_MAX_PROOF_SIZE: u64 = 2 * 1024 * 1024;
+/// The default `max_storage_deposit_limit` on a test network, in planck: 1 KSM (12 decimals). The
+/// Kreivo endpoint takes its dry run's deposit plus a fifth; the plan records 0.0133 KSM on a
+/// first mint and about 0.0067 KSM for each new reference.
+pub const DEFAULT_MAX_STORAGE_DEPOSIT_LIMIT: u128 = 1_000_000_000_000;
+
+/// The most a payout (EVM) or a mint or refund mint (the issuing network) may cost, per network
+/// (GHSA-4m53-4h57-cq3m): bytes that answer the order but would spend the delivery key's native
+/// balance on fees, gas or tips past these are refused, as a cancel past `cancel_max_fee_per_gas`
+/// is. `None` is a ceiling not declared, and fails closed: nothing is signed against it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ceilings {
+    /// The highest `maxFeePerGas`, in wei.
+    pub max_fee_per_gas: Option<u128>,
+    /// The highest `maxPriorityFeePerGas`, in wei.
+    pub max_priority_fee_per_gas: Option<u128>,
+    /// The highest gas limit.
+    pub max_gas: Option<u64>,
+    /// The highest tip.
+    pub max_tip: Option<u128>,
+    /// The highest weight `ref_time`.
+    pub max_ref_time: Option<u64>,
+    /// The highest weight `proof_size`.
+    pub max_proof_size: Option<u64>,
+    /// The highest storage deposit limit.
+    pub max_storage_deposit_limit: Option<u128>,
+}
+
+impl Ceilings {
+    /// The EVM ceilings this network does not declare, by their configuration names.
+    pub fn missing_evm(&self) -> Vec<&'static str> {
+        [
+            ("max_fee_per_gas", self.max_fee_per_gas.is_none()),
+            (
+                "max_priority_fee_per_gas",
+                self.max_priority_fee_per_gas.is_none(),
+            ),
+            ("max_gas", self.max_gas.is_none()),
+        ]
+        .into_iter()
+        .filter_map(|(name, missing)| missing.then_some(name))
+        .collect()
+    }
+
+    /// The issuing network's ceilings this network does not declare, by their configuration names.
+    pub fn missing_kreivo(&self) -> Vec<&'static str> {
+        [
+            ("max_tip", self.max_tip.is_none()),
+            ("max_ref_time", self.max_ref_time.is_none()),
+            ("max_proof_size", self.max_proof_size.is_none()),
+            (
+                "max_storage_deposit_limit",
+                self.max_storage_deposit_limit.is_none(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, missing)| missing.then_some(name))
+        .collect()
+    }
+
+    /// Why an EIP-1559 payout's fees or gas are past these ceilings, if they are: a ceiling not
+    /// declared refuses everything. The priority fee is also never above the max fee.
+    pub fn evm_excess(&self, tx: &crate::delivery::EvmTx) -> Option<String> {
+        let over = |what: &str, value: u128, ceiling: Option<u128>| match ceiling {
+            None => Some(format!("{what} has no ceiling declared for the network")),
+            Some(c) if value > c => Some(format!("{what} {value} is above the ceiling {c}")),
+            Some(_) => None,
+        };
+        over("max_fee_per_gas", tx.max_fee, self.max_fee_per_gas)
+            .or_else(|| {
+                over(
+                    "max_priority_fee_per_gas",
+                    tx.priority_fee,
+                    self.max_priority_fee_per_gas,
+                )
+            })
+            .or_else(|| over("gas", u128::from(tx.gas), self.max_gas.map(u128::from)))
+            .or_else(|| {
+                (tx.priority_fee > tx.max_fee).then(|| {
+                    format!(
+                        "max_priority_fee_per_gas {} is above max_fee_per_gas {}",
+                        tx.priority_fee, tx.max_fee
+                    )
+                })
+            })
+    }
+
+    /// Why a Kreivo contract call's tip, weight or storage deposit limit is past these ceilings,
+    /// if it is: a ceiling not declared, or a call with no storage deposit limit, refuses.
+    pub fn kreivo_excess(&self, tx: &crate::delivery::KreivoTx) -> Option<String> {
+        let over = |what: &str, value: u128, ceiling: Option<u128>| match ceiling {
+            None => Some(format!("{what} has no ceiling declared for the network")),
+            Some(c) if value > c => Some(format!("{what} {value} is above the ceiling {c}")),
+            Some(_) => None,
+        };
+        over("tip", tx.tip, self.max_tip)
+            .or_else(|| {
+                over(
+                    "ref_time",
+                    u128::from(tx.ref_time),
+                    self.max_ref_time.map(u128::from),
+                )
+            })
+            .or_else(|| {
+                over(
+                    "proof_size",
+                    u128::from(tx.proof_size),
+                    self.max_proof_size.map(u128::from),
+                )
+            })
+            .or_else(|| match tx.storage_deposit_limit {
+                None => Some("the call sets no storage deposit limit".to_owned()),
+                Some(limit) => over(
+                    "storage_deposit_limit",
+                    limit,
+                    self.max_storage_deposit_limit,
+                ),
+            })
     }
 }
 
@@ -734,6 +927,7 @@ impl Config {
                 ),
                 None => None,
             };
+            let ceilings = resolve_ceilings(n)?;
             let hex32 = |field: &str, text: &str| -> Result<Vec<u8>, ConfigError> {
                 hex::decode(text.strip_prefix("0x").unwrap_or(text))
                     .ok()
@@ -786,6 +980,7 @@ impl Config {
                 contract_account,
                 chain_id: n.chain_id,
                 cancel_max_fee_per_gas,
+                ceilings,
                 genesis,
                 delivery,
             };
@@ -925,6 +1120,22 @@ impl Config {
                         b.network
                     ));
                 }
+                // GHSA-4m53-4h57-cq3m: the signer bounds what a payout or a mint may spend on
+                // fees, gas and tips, so a production network declares every ceiling; a test
+                // network takes the defaults for those it leaves out.
+                let missing = match purpose.as_str() {
+                    PAYOUT => network.ceilings.missing_evm(),
+                    MINT | REFUND_MINT => network.ceilings.missing_kreivo(),
+                    _ => Vec::new(),
+                };
+                if !missing.is_empty() {
+                    return refuse(format!(
+                        "network {}: a {purpose} on a production network needs its fee ceilings; \
+                         {} not declared (REQ-AR-3)",
+                        b.network,
+                        missing.join(", ")
+                    ));
+                }
                 let policy = KeyPolicy {
                     key: b.key.clone(),
                     window_cap,
@@ -1029,6 +1240,87 @@ pub fn confirm_store_environment(
         }
     }
     Ok(())
+}
+
+/// A network's fee ceilings, checked and resolved: the EVM ones only on an EVM network, the issuing
+/// network's only on it; on a test network, each one left out takes its default; on a production
+/// network, one left out stays undeclared (and a payout or mint binding on it is refused).
+fn resolve_ceilings(n: &Network) -> Result<Ceilings, ConfigError> {
+    let evm = n.chain_id.is_some();
+    let test = n.environment == Environment::Test;
+    let decimal = |field: &str, text: &Option<String>| -> Result<Option<u128>, ConfigError> {
+        text.as_deref()
+            .map(|t| {
+                parse_minor_units(t).ok_or_else(|| {
+                    ConfigError(format!("network {}: {field} is not a decimal count", n.id))
+                })
+            })
+            .transpose()
+    };
+    let declared_evm =
+        n.max_fee_per_gas.is_some() || n.max_priority_fee_per_gas.is_some() || n.max_gas.is_some();
+    if declared_evm && !evm {
+        return refuse(format!(
+            "network {}: max_fee_per_gas, max_priority_fee_per_gas and max_gas are an EVM \
+             network's",
+            n.id
+        ));
+    }
+    let declared_kreivo = n.max_tip.is_some()
+        || n.max_ref_time.is_some()
+        || n.max_proof_size.is_some()
+        || n.max_storage_deposit_limit.is_some();
+    if declared_kreivo && !n.issuing {
+        return refuse(format!(
+            "network {}: max_tip, max_ref_time, max_proof_size and max_storage_deposit_limit are \
+             the issuing network's",
+            n.id
+        ));
+    }
+    let max_fee_per_gas = decimal("max_fee_per_gas", &n.max_fee_per_gas)?;
+    let max_priority_fee_per_gas =
+        decimal("max_priority_fee_per_gas", &n.max_priority_fee_per_gas)?;
+    let max_tip = decimal("max_tip", &n.max_tip)?;
+    let max_storage_deposit_limit =
+        decimal("max_storage_deposit_limit", &n.max_storage_deposit_limit)?;
+    // A ceiling of zero where nothing can cost zero would refuse every payout or mint: a mistake,
+    // refused here rather than met at the first delivery. A tip of zero is the endpoint's own.
+    for (field, zero) in [
+        ("max_fee_per_gas", max_fee_per_gas == Some(0)),
+        ("max_gas", n.max_gas == Some(0)),
+        ("max_ref_time", n.max_ref_time == Some(0)),
+        ("max_proof_size", n.max_proof_size == Some(0)),
+    ] {
+        if zero {
+            return refuse(format!(
+                "network {}: {field} of zero would refuse every delivery",
+                n.id
+            ));
+        }
+    }
+    let or_default = |declared: Option<u128>, default: u128, applies: bool| {
+        declared.or((test && applies).then_some(default))
+    };
+    let or_default64 = |declared: Option<u64>, default: u64, applies: bool| {
+        declared.or((test && applies).then_some(default))
+    };
+    Ok(Ceilings {
+        max_fee_per_gas: or_default(max_fee_per_gas, DEFAULT_MAX_FEE_PER_GAS, evm),
+        max_priority_fee_per_gas: or_default(
+            max_priority_fee_per_gas,
+            DEFAULT_MAX_PRIORITY_FEE_PER_GAS,
+            evm,
+        ),
+        max_gas: or_default64(n.max_gas, DEFAULT_MAX_GAS, evm),
+        max_tip: or_default(max_tip, DEFAULT_MAX_TIP, n.issuing),
+        max_ref_time: or_default64(n.max_ref_time, DEFAULT_MAX_REF_TIME, n.issuing),
+        max_proof_size: or_default64(n.max_proof_size, DEFAULT_MAX_PROOF_SIZE, n.issuing),
+        max_storage_deposit_limit: or_default(
+            max_storage_deposit_limit,
+            DEFAULT_MAX_STORAGE_DEPOSIT_LIMIT,
+            n.issuing,
+        ),
+    })
 }
 
 /// A decimal count of minor units (`INV-11`): digits only, at most `u128::MAX`.
