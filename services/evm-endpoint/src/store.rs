@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the endpoint reads from and writes to the store besides observations: the network's
 //! watermark and gaps (`REQ-OB-3`, `AC-D2.3`), the other tokens' ranges and gaps, apart from the
-//! watermark (migration 0151), and the final heads it reads under (`REQ-OB-2`, `INV-16`). Every write is append-only (`F-007`'s tables, migration 0018; `final_heads`, 0014).
+//! watermark (migration 0152), and the final heads it reads under (`REQ-OB-2`, `INV-16`). Every write is append-only (`F-007`'s tables, migration 0018; `final_heads`, 0014).
 
 use std::collections::HashSet;
 
@@ -169,7 +169,7 @@ pub async fn record_gap(
     Ok(())
 }
 
-/// How far the other tokens' stream has gone (migration 0151): the last block of its last range,
+/// How far the other tokens' stream has gone (migration 0152): the last block of its last range,
 /// read or a gap. It moves past a gap, which stays open until a read covers it.
 pub async fn other_frontier(pool: &PgPool, network: &str) -> Result<Option<u64>, sqlx::Error> {
     let w: Option<i64> =

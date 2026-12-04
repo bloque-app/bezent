@@ -406,7 +406,7 @@ pub const MATRIX: &[(&str, &str, &[&str])] = &[
 ];
 
 /// What the EVM endpoint reads: the endpoints' common tables, its login-to-network mapping
-/// (migration 0056) and its ranges of tokens it does not admit (migration 0151).
+/// (migration 0056) and its ranges of tokens it does not admit (migration 0152).
 const EVM_ENDPOINT_SELECT: &[&str] = &[
     "admitted_tokens",
     "assets",
@@ -423,7 +423,7 @@ const EVM_ENDPOINT_SELECT: &[&str] = &[
     "observation_ranges",
     "observation_watermarks",
     "observations",
-    // Migration 0151: the ranges of tokens it does not admit, apart from the watermark.
+    // Migration 0152: the ranges of tokens it does not admit, apart from the watermark.
     "other_token_gaps",
     "other_token_ranges",
     "prepared_transactions",
@@ -435,7 +435,7 @@ const EVM_ENDPOINT_SELECT: &[&str] = &[
 
 /// What the EVM endpoint appends: the endpoints' common records, the delivery account's fee
 /// position (migration 0110; the Kreivo endpoint's own is `KREIVO_ENDPOINT_INSERT`, migration 0130)
-/// and the ranges of tokens it does not admit (migration 0151).
+/// and the ranges of tokens it does not admit (migration 0152).
 const EVM_ENDPOINT_INSERT: &[&str] = &[
     "event_log",
     "fee_position_readings",

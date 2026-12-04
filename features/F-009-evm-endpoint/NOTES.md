@@ -179,7 +179,7 @@ watermark, every arrival and every payout proof. Fixed:
   the directing contracts, the admitted tokens' `Upgraded`. The emitter is anyone's to call, so the watermark takes its
   `Reference`s only from the receipts of transactions in which the vault sent a watched token (`Rpc::receipt_logs`).
 - **Other tokens** are still recorded (`OtherArrival`, which a refund may name, `REQ-IN-6`; `UndecodedTransfer`; bare
-  `UnpairedReference`s): by a stream of their own, up to the watermark, in `other_token_ranges` (migration 0151). A
+  `UnpairedReference`s): by a stream of their own, up to the watermark, in `other_token_ranges` (migration 0152). A
   block it cannot read alone is a gap there, passed, and retried hourly; it never holds the watermark or a proof. A
   zero `Transfer` of an other token is not recorded; a `Transfer` from the vault of an other token is not read.
 - A failing range is halved down to one block before it is a gap (N3).

@@ -36,7 +36,7 @@
 //! **Other tokens** (`REQ-IN-6`): a token that is not watched still reaches the vault, and is an
 //! unassociated arrival a refund may name. Its `Transfer`s to the vault (not those of nothing), and
 //! the emitter's bare `Reference`s, are read by a stream of their own, up to the watermark and
-//! never past it, recorded in `other_token_ranges` (migration 0151), never in `observation_ranges`.
+//! never past it, recorded in `other_token_ranges` (migration 0152), never in `observation_ranges`.
 //! A block it cannot read alone is a gap there, which it passes and tries again an hour later:
 //! nothing in it holds the watermark, an arrival of an admitted token, or a proof. Each step reads
 //! at most `max_ranges_per_step` of its ranges and one `max_range`'s halvings, after the
@@ -998,7 +998,7 @@ impl<R: Rpc> Follower<'_, R> {
 enum Ranges {
     /// `observation_ranges`: the watermark's.
     Watermark,
-    /// `other_token_ranges` (migration 0151): the other tokens' stream, never the watermark's.
+    /// `other_token_ranges` (migration 0152): the other tokens' stream, never the watermark's.
     OtherTokens,
 }
 
