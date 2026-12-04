@@ -147,11 +147,12 @@ async fn chain_fixture(pool: &PgPool, network: &str, purpose: &str) -> ChainFixt
          RETURNING id"
     ))
     .await;
+    // Block 1's head, and block 10's, which the proof of [`chain_records`] rests on (0153).
     exec(
         pool,
         &format!(
             "INSERT INTO final_heads (network, block_number, block_hash, block_time) \
-             VALUES ('{network}', 1, '\\x01', now())"
+             VALUES ('{network}', 1, '\\x01', now()), ('{network}', 10, '\\x0a', now())"
         ),
     )
     .await;
@@ -884,11 +885,17 @@ async fn issue_36_an_unassociated_refund_pays_out_in_the_arrivals_own_token(pool
 #[sqlx::test(migrator = "bezent_store::MIGRATOR")]
 async fn should_fix_no_login_chooses_or_claims_a_transition_id(pool: PgPool) {
     delivery_declarations(&pool).await;
+    // A deposit bound to an arrival, on a declared route: what the ingress accepts (0153).
     exec(
         &pool,
-        "INSERT INTO transfers (bridge_reference, request_reference, kind, asset, amount, \
-             destination_network, destination, state) \
-         VALUES ('bz-d-2', 'req-2', 'deposit', 'usd', 1000000, 'kreivo', '0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20', 'Received')",
+        "INSERT INTO routes (asset, network, direction, minimum, maximum, window_limit, \
+             window_seconds, capacity, cutoffs, completion_budget_seconds) \
+         VALUES ('usd', 'polygon', 'deposit', 10000, 10000000, 100000000, 86400, 100, '[]', 3600); \
+         INSERT INTO transfers (bridge_reference, request_reference, kind, asset, amount, \
+             destination_network, destination, state, source_network, source_block_number, \
+             source_block_hash, source_position_kind, source_position_index) \
+         VALUES ('bz-d-2', 'req-2', 'deposit', 'usd', 1000000, 'kreivo', '0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20', 'Received', \
+             'polygon', 10, '\\xaa', 'log', 0)",
     )
     .await;
     let ingress = login(&pool, "audit_ingress_for_tests", bezent_store::INGRESS_ROLE).await;

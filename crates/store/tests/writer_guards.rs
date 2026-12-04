@@ -47,7 +47,10 @@ async fn declarations(pool: &PgPool) {
              INSERT INTO admitted_tokens (network, token, asset, precision) VALUES \
                ('origin-a', 'token-a', 'asset-a', 6); \
              INSERT INTO reserves (asset, network, address) VALUES \
-               ('asset-a', 'origin-a', '{RESERVE}')"
+               ('asset-a', 'origin-a', '{RESERVE}'); \
+             INSERT INTO routes (asset, network, direction, minimum, maximum, window_limit, \
+                 window_seconds, capacity, cutoffs, completion_budget_seconds) VALUES \
+               ('asset-a', 'origin-a', 'deposit', 1, 1000000, 10000000, 86400, 100, '[]', 3600)"
         ),
     )
     .await;
@@ -719,6 +722,20 @@ async fn m1b_an_ingress_login_cannot_insert_a_withdrawal_nor_a_transfer_at_sourc
 #[sqlx::test(migrator = "bezent_store::MIGRATOR")]
 async fn m1b_a_row_inserted_first_cannot_block_the_cores_withdrawal(pool: PgPool) {
     networks(&pool, &[1]).await;
+    // The redemption the core's withdrawal is made from (migration 0153).
+    redemption_observed(
+        &pool,
+        "issuing",
+        5,
+        "cc",
+        "redeemer-1",
+        "55",
+        "asset-a",
+        "1000",
+        "origin-a",
+        "0xpayee",
+    )
+    .await;
     let ingress = login(
         &pool,
         "wg_m1b3_ingress_for_tests",
@@ -1095,6 +1112,20 @@ async fn s7_the_core_cannot_refund_a_withdrawal_no_payout_attempt_was_ordered_fo
 #[sqlx::test(migrator = "bezent_store::MIGRATOR")]
 async fn s8_an_ingress_login_cannot_claim_the_id_of_the_cores_next_withdrawal(pool: PgPool) {
     networks(&pool, &[1, 2, 3]).await;
+    // The redemption the core's withdrawal is made from (migration 0153).
+    redemption_observed(
+        &pool,
+        "issuing",
+        6,
+        "cc",
+        "redeemer-1",
+        "56",
+        "asset-a",
+        "1000",
+        "origin-a",
+        "0xpayee",
+    )
+    .await;
     let ingress = login(&pool, "wg_s8_ingress_for_tests", bezent_store::INGRESS_ROLE).await;
     let core = login(&pool, "wg_s8_core_for_tests", bezent_store::CORE_ROLE).await;
     let overriding =
