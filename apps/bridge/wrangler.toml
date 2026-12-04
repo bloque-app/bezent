@@ -3,7 +3,9 @@
 # The bridge web app on Cloudflare Workers static assets (F-018 plan part 4; NOTES.md, "Hosting"): an
 # assets-only Worker, with no script of its own, serving the reproducible build in dist/ and its _headers
 # (the CSP). No binding, no variable, no secret. Deploying is not part of CI: a release deploys the dist/ whose
-# hash CI published (`npx wrangler deploy` from this directory, by whoever holds the Cloudflare account).
+# hash CI published (`npm run deploy` from this directory, by whoever holds the Cloudflare account: that runs the
+# wrangler the lock file pins, installed with `npm ci --ignore-scripts`, never a freshly fetched one). Afterwards,
+# `npm run verify-origin -- https://<origin>` compares what the origin serves with CI's dist.SHA256SUMS.
 name = "bezent-bridge"
 compatibility_date = "2026-11-01"
 

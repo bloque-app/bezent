@@ -10,6 +10,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Read-only by default; a job that needs more says so itself.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
@@ -21,7 +25,7 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: (rustup toolchain install || rustup show) && cargo --version
       - run: cargo fmt --all -- --check
 
@@ -29,9 +33,9 @@ jobs:
     name: build and clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: (rustup toolchain install || rustup show) && cargo --version
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The empty services start, read their config path, and exit cleanly (T-001-01). The ingress
@@ -72,7 +76,7 @@ jobs:
       # Each store test creates its own database on this server (#[sqlx::test]).
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-postgres
         id: pg
         with:
@@ -82,7 +86,7 @@ jobs:
           dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
       - run: tools/ci/pg-up.sh "${{ steps.pg.outputs.image }}"
       - run: (rustup toolchain install || rustup show) && cargo --version
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The restore drill (T-001-05) runs pg_dump and psql; their major version must be at least
       # the server's.
       - name: PostgreSQL client 16
@@ -119,9 +123,9 @@ jobs:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       BEZENT_TEST_FRESH_SERVER: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: (rustup toolchain install || rustup show) && cargo --version
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test -p bezent-migrate --test migrate --locked createrole_owner -- --test-threads=1
 
   # The services reach PostgreSQL over TLS and fail closed (bezent_store::tls): against a server that
@@ -130,7 +134,7 @@ jobs:
     name: database TLS
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/ci-postgres
         id: pg
         with:
@@ -140,7 +144,7 @@ jobs:
           dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
       - run: tools/ci/pg-up.sh "${{ steps.pg.outputs.image }}"
       - run: (rustup toolchain install || rustup show) && cargo --version
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: A PostgreSQL that forces TLS
         env:
           BEZENT_CI_POSTGRES_IMAGE: ${{ steps.pg.outputs.image }}
@@ -177,8 +181,8 @@ jobs:
       BEZENT_VAULT_PLUGIN_NAME: bezent-evm-signer
       BEZENT_VAULT_PLUGIN_MOUNT: signer-bezent
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.26.1"
           cache: false
@@ -234,7 +238,7 @@ jobs:
             exit 1
           fi
       - run: (rustup toolchain install || rustup show) && cargo --version
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test -p bezent-vault --locked -- --include-ignored
       - name: The signer's signing-plugin engine against the plugin
         run: cargo test -p bezent-signer --locked --test vault_plugin --test engines -- --include-ignored
@@ -258,7 +262,7 @@ jobs:
       BEZENT_EVM_FORK_URL_BASE: ${{ secrets.BASE_RPC_URL || 'https://mainnet.base.org' }}
       BEZENT_EVM_FORK_URL_BSC: ${{ secrets.BSC_RPC_URL || 'https://bsc-mainnet.public.blastapi.io' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: true
       - uses: ./.github/actions/ci-postgres
@@ -270,12 +274,12 @@ jobs:
           dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
       - run: tools/ci/pg-up.sh "${{ steps.pg.outputs.image }}"
       - run: (rustup toolchain install || rustup show) && cargo --version
-      - uses: Swatinem/rust-cache@v2
-      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
           version: v1.7.1
       - name: anvil's fork state cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.foundry/cache/rpc
           key: evm-endpoint-fork-${{ hashFiles('e2e/evm/forks.env', 'services/evm-endpoint/tests/fork.rs') }}
@@ -290,14 +294,14 @@ jobs:
     name: criteria map and release gate self-test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: python3 -m unittest discover -s tools/ci -p 'test_*.py' -v
       - name: Every V0 acceptance criterion has a test at its layer
         run: |
           python3 tools/ci/criteria_map.py | tee criteria-map.md
           cat criteria-map.md >> "$GITHUB_STEP_SUMMARY"
         shell: bash
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: criteria-map
@@ -306,25 +310,25 @@ jobs:
 
   # Licensing (docs/oss/LICENSING.md): every tracked file carries its licence (an SPDX header where
   # the format allows a comment, REUSE.toml otherwise), the licence its path requires, and every
-  # dependency's licence is on deny.toml's list. Runs for every pull request, forks included: it
-  # needs no secret.
+  # dependency passes cargo-deny (deny.toml: advisories, bans, licences, sources). Runs for every pull request,
+  # forks included: it needs no secret.
   licensing:
     name: licence headers, REUSE and dependency licences
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: SPDX headers and Cargo licence fields
         run: python3 tools/oss/spdx.py --check
       - name: REUSE compliance
-        uses: fsfe/reuse-action@v5
+        uses: fsfe/reuse-action@bb774aa972c2a89ff34781233d275075cbddf542 # v5.0.0
       - run: (rustup toolchain install || rustup show) && cargo --version
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-deny
-      - name: Dependency licences (workspace)
-        run: cargo deny check licenses
-      - name: Dependency licences (ink! contract)
-        run: cd contracts/bezent && cargo deny check licenses
+      - name: Dependency checks (workspace)
+        run: cargo deny check
+      - name: Dependency checks (ink! contract)
+        run: cd contracts/bezent && cargo deny check
 
   # Secrets: the whole tree is scanned on every pull request. The allowlist (.gitleaks.toml) names the
   # published test keys and public constants; anything else fails the job.
@@ -332,10 +336,15 @@ jobs:
     name: secret scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: gitleaks
         run: |
-          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz | tar -xz gitleaks
+          # The SHA-256 is the one in the release's gitleaks_8.30.1_checksums.txt; a different download fails the job.
+          GITLEAKS_SHA256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          curl -sSfL -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum --check --strict -
+          tar -xz -f gitleaks.tar.gz gitleaks
+          rm gitleaks.tar.gz
           ./gitleaks dir --config .gitleaks.toml --redact --no-banner --exit-code 1 .

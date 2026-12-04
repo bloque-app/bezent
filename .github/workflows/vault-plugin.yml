@@ -40,13 +40,13 @@ jobs:
       matrix:
         run: [a, b]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.26.1"
           cache: false
       - run: tools/ci/build-vault-plugin.sh "$RUNNER_TEMP/out"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: plugin-build-${{ matrix.run }}
           path: ${{ runner.temp }}/out/
@@ -61,8 +61,8 @@ jobs:
     outputs:
       sha256: ${{ steps.sum.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: plugin-build-*
           path: ${{ runner.temp }}/builds
@@ -87,7 +87,7 @@ jobs:
           cp "$b/plugin-build-a/blockchain-signer-vault-plugin" "$b/plugin-build-a/SHA256SUMS" "$RUNNER_TEMP/final/"
           test "$a" = "$c" || { echo "the two builds differ" >&2; exit 1; }
           test "$a" = "$pin" || { echo "the build is not the pinned one" >&2; exit 1; }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && steps.sum.outputs.sha256 != ''
         with:
           name: vault-signing-plugin-linux-amd64
@@ -103,8 +103,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: vault-signing-plugin-linux-amd64
           path: ${{ runner.temp }}/final

@@ -59,7 +59,7 @@ jobs:
       BEZENT_E2E_FORK_URL: ${{ secrets.POLYGON_RPC_URL || 'https://polygon.gateway.tenderly.co' }}
     steps:
       # The vault's contracts are the submodules of contracts/evm.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: true
       - uses: ./.github/actions/ci-postgres
@@ -71,12 +71,12 @@ jobs:
           dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
       - run: tools/ci/pg-up.sh "${{ steps.pg.outputs.image }}"
       - run: (rustup toolchain install || rustup show) && cargo --version
-      - uses: Swatinem/rust-cache@v2
-      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
           version: v1.7.1
       - name: anvil's fork state cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.foundry/cache/rpc
           key: full-chain-fork-${{ hashFiles('e2e/evm/forks.env') }}
