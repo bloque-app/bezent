@@ -63,7 +63,11 @@ emitter and the block to search its payouts from (left out, the status page does
 
 `BRIDGE_STATUS_URL` names the public status route (T-018-10), https only (a test bed build may name a loopback http
 URL). It is unset by default, and then the status page reads chain data alone; set, the CSP admits its origin and
-nothing else, and its answer is shown beside the chain's as what bezent reports, never as an outcome.
+nothing else, and its answer is shown beside the chain's as what bezent reports, never as an outcome. The route is a
+server: a lookup reaches it only when the user clicks "Ask bezent" (never as part of reading the chain, and never from
+a `#status=` link), the footer says so in such a build, and the answer is read only for what the page knows: a state
+of SPEC §5.4, a condition of §10 and a role are shown only if they are one of those, a hash, a number or a time only if
+it has its shape, and anything else as "unrecognised".
 
 Point the wallet's chain 137 at the fork yourself: the app refuses a contract whose code hash, `token()` or
 `reserve()` is not the pinned one, so a wallet left on the real Polygon is refused, not sent there.
@@ -126,6 +130,10 @@ BEZENT_WRITE_VECTORS=1 cargo test -p bezent-core-service --test bridge_app_vecto
   address, shows it, and disables every input until the deposit ends. The recipient is checked on Kreivo again on
   the snapshot, the snapshot is what is sent, and after the receipt the page shows the `Directed` log's recipient
   (as SS58), amount and refund, and fails loudly if any differs from the snapshot.
+- **The recipient picker** lists the accounts of a Kreivo wallet the redeem could sign with, by the redeem's own filter
+  (a Substrate key, and not bound to another chain; until the light client gives Kreivo's genesis hash, none that is
+  bound to any chain), and says that the recipient must be able to sign on Kreivo, since it is the account that
+  redeems the bridged asset later.
 - **The recipient check** reads Kreivo with a deadline: a light client that does not answer fails closed with a
   message, and the page stays usable. It also refuses an account at Kreivo's `MaxConsumers` (16), which a first
   mint of bUSDC cannot take a consumer reference from.

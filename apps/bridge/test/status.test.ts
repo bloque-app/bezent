@@ -13,7 +13,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { getAddress, type Hex } from 'viem';
 import { connect, deposit, readContract } from '../src/evm/deposit';
 import { checkPayout, depositOnPolygon, findPayout } from '../src/status/polygon';
-import { depositByCoordinate, parseAnswer, withdrawalByRedemption } from '../src/status/route';
+import { depositByCoordinate, parseAnswer, ROUTE_CONDITIONS, ROUTE_MAX_BYTES, withdrawalByRedemption } from '../src/status/route';
 import { BLOCK_HASH, EMITTER, mockWallet, network, OWNER } from './mock-wallet';
 
 const RECIPIENT: Hex = '0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d';
@@ -240,7 +240,7 @@ describe('the public status route', () => {
       );
       return new Response(
         JSON.stringify({
-          state: 'Minted',
+          state: 'Completed',
           conditions: ['CND-DepositWindow', 7],
           coordinates: [{ network: 'kreivo', role: 'mint', block_number: 41, final: true, requester: 'x' }, { nope: 1 }],
           request_reference: 'never shown',
@@ -252,7 +252,7 @@ describe('the public status route', () => {
     const r = await depositByCoordinate('https://status.example', { network: 'polygon', blockNumber: 100n, blockHash: BLOCK_HASH, positionKind: 'log', positionIndex: 41 }, fetcher as typeof fetch);
     expect(r).toEqual({
       kind: 'answer',
-      answer: { state: 'Minted', conditions: ['CND-DepositWindow'], coordinates: [{ network: 'kreivo', role: 'mint', block_number: 41, final: true }], updated_at: '2026-11-16T00:00:00Z' },
+      answer: { state: 'Completed', conditions: ['CND-DepositWindow'], coordinates: [{ network: 'kreivo', role: 'mint', block_number: 41, final: true }], updated_at: '2026-11-16T00:00:00Z' },
     });
   });
 
@@ -265,7 +265,7 @@ describe('the public status route', () => {
       conditions: ['CND-DepositWindow'],
       coordinates: [
         { network: 'polygon', role: 'arrival', block_number: 100, block_hash: BLOCK_HASH, position_kind: 'log', position_index: 41, final: true },
-        { network: 'kreivo', role: 'mint', block_number: 7, block_hash: '0xcc', final: false },
+        { network: 'kreivo', role: 'mint', block_number: 7, block_hash: `0x${'cc'.repeat(32)}`, final: false },
       ],
       transfers: [{ role: 'deposit', bridge_reference: 'bz-d-071b8b19756a50ad5929639577cdea067cc85a88', state: 'Source-Final', condition: 'CND-DepositWindow' }],
       updated_at: '2026-11-17T00:00:00Z',
@@ -275,10 +275,54 @@ describe('the public status route', () => {
       conditions: ['CND-DepositWindow'],
       coordinates: [
         { network: 'polygon', role: 'arrival', block_number: 100, block_hash: BLOCK_HASH, position_kind: 'log', position_index: 41, final: true },
-        { network: 'kreivo', role: 'mint', block_number: 7, block_hash: '0xcc', final: false },
+        { network: 'kreivo', role: 'mint', block_number: 7, block_hash: `0x${'cc'.repeat(32)}`, final: false },
       ],
       updated_at: '2026-11-17T00:00:00Z',
     });
+  });
+
+  it('shows anything it does not recognise as "unrecognised", never as written (issue #165)', () => {
+    const a = parseAnswer({
+      state: 'Send your funds to 0xabc now',
+      conditions: ['CND-Paused', 'CND-Paused', 'CND-Invented', 'Visit https://evil.example', 7],
+      coordinates: [
+        { network: 'Go to evil.example', role: 'pay here', tx_hash: '0x12', block_hash: 'x'.repeat(5000), block_number: '12abc', position_kind: 'LOG!', position_index: -1, final: 'yes' },
+        { network: 'polygon', role: 'arrival', tx_hash: `0x${'AB'.repeat(32)}`, block_number: '100', position_index: 3, final: false },
+      ],
+      updated_at: 'tomorrow, at the bank',
+    });
+    expect(a.state).toBe('unrecognised');
+    expect(a.conditions).toEqual(['CND-Paused', 'unrecognised']);
+    expect(a.coordinates[0]).toEqual({
+      network: 'unrecognised',
+      role: 'unrecognised',
+      tx_hash: 'unrecognised',
+      block_hash: 'unrecognised',
+      block_number: 'unrecognised',
+      position_kind: 'unrecognised',
+      position_index: 'unrecognised',
+      final: 'unrecognised',
+    });
+    expect(a.coordinates[1]).toEqual({ network: 'polygon', role: 'arrival', tx_hash: `0x${'ab'.repeat(32)}`, block_number: '100', position_index: 3, final: false });
+    expect(a.updated_at).toBe('unrecognised');
+    expect(JSON.stringify(a)).not.toMatch(/evil|bank|funds/);
+  });
+
+  it('knows every state of SPEC §5.4 and every condition of §10, and caps what it reads (issue #165)', () => {
+    for (const state of ['Received', 'Refused', 'Accepted', 'Source-Final', 'Delivering', 'Delivered', 'Completed', 'Refunding', 'Refunded', 'Expired', 'Withdrawn', 'Needs-Review']) {
+      expect(parseAnswer({ state }).state).toBe(state);
+    }
+    expect(ROUTE_CONDITIONS).toHaveLength(14);
+    const many = parseAnswer({ state: 'Accepted', conditions: Array.from({ length: 500 }, (_, i) => `CND-${i}`), coordinates: Array.from({ length: 500 }, () => ({ network: 'polygon' })) });
+    expect(many.conditions).toEqual(['unrecognised']);
+    expect(many.coordinates).toHaveLength(8);
+    expect(parseAnswer({ state: 'Accepted', updated_at: '2026-11-17T00:00:00.123Z' }).updated_at).toBe('2026-11-17T00:00:00.123Z');
+  });
+
+  it('refuses an answer larger than the page reads', async () => {
+    const big = JSON.stringify({ state: 'Accepted', pad: 'x'.repeat(ROUTE_MAX_BYTES) });
+    const r = await withdrawalByRedemption('https://s.example', 'H', REF, (async () => new Response(big, { status: 200 })) as typeof fetch);
+    expect(r).toEqual({ kind: 'error', reason: 'the status route’s answer is larger than the page reads' });
   });
 
   it('says not found, and an error, without throwing', async () => {

@@ -20,6 +20,7 @@ import { decodeSs58, encodeSs58, parseRecipient } from './lib/ss58';
 import { fromHex, type Hex } from './lib/bytes';
 import { connectKreivo, type Kreivo } from './kreivo/client';
 import { readRecipient } from './kreivo/recipient';
+import { usable } from './kreivo/wallets';
 import { LOCKED_CONTAINERS, LOCKED_IDS, lockControls, reviewRows, runDeposit, takeSnapshot, type Lockable, type Snapshot } from './review';
 import { $, errorText, facts, note, progressList, say } from './ui/dom';
 import { initRedeem, REDEEM_LOCKED_CONTAINERS, REDEEM_LOCKED_IDS } from './ui/redeem';
@@ -269,6 +270,17 @@ function onRecipient() {
   render();
 }
 
+/** Kreivo's genesis hash from its chain spec, or undefined while the light client has not reached it. */
+async function kreivoGenesis(): Promise<string | undefined> {
+  const k = state.kreivo;
+  if (!k) return undefined;
+  try {
+    return (await k.client.getChainSpecData()).genesisHash;
+  } catch {
+    return undefined;
+  }
+}
+
 $('from-kreivo-wallet').addEventListener('click', () => void kreivoAccounts());
 async function kreivoAccounts() {
   if (state.busy) return;
@@ -280,11 +292,21 @@ async function kreivoAccounts() {
     return;
   }
   const prefix = state.network?.kreivo.ss58Prefix ?? 2;
+  // The same filter as the redeem's (kreivo/wallets.ts): a Substrate key, and one not bound to another chain. The
+  // recipient must be able to sign a redeem on Kreivo, so an Ethereum-type or other-chain-locked account is not
+  // offered. Kreivo's genesis hash comes from its chain spec; until the light client has it, an account bound to
+  // any chain is left out.
+  const genesis = await kreivoGenesis();
   const buttons: HTMLElement[] = [];
+  let hidden = 0;
   for (const name of names) {
     try {
       const ext = await connectInjectedExtension(name, 'bezent bridge');
       for (const a of ext.getAccounts()) {
+        if (!usable(a, genesis)) {
+          hidden++;
+          continue;
+        }
         const d = decodeSs58(a.address);
         if (!d) continue;
         const address = encodeSs58(fromHex(d.account), prefix);
@@ -303,7 +325,9 @@ async function kreivoAccounts() {
       // The user declined this extension; the others may still answer.
     }
   }
-  box.replaceChildren(...(buttons.length ? buttons : [note('No Kreivo account was shared.')]));
+  const notes: HTMLElement[] = [];
+  if (hidden > 0) notes.push(note(`${hidden} account(s) are not listed: not a Substrate key, or bound to another chain${genesis ? '' : ' (Kreivo has not answered yet, so every chain-bound account is left out)'}.`));
+  box.replaceChildren(...(buttons.length ? buttons : [note('No Kreivo account that can sign on Kreivo was shared.')]), ...notes);
 }
 
 /** The recipient pre-check (amendment 0029, Open 7): refuses, before signing, an account that cannot
