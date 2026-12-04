@@ -23,10 +23,17 @@
 //! that does not hold a time. The service removes the file at start ([`Heartbeat::reset`]), so a file
 //! left on a volume by an earlier run never passes.
 //!
+//! The file lives in a private directory by default (`/tmp/bezent-<uid>`, created 0700 and refused unless
+//! it is a real directory owned by the running user with no group or other access), never directly in
+//! a shared one. Files are created with `O_NOFOLLOW` (the temporary file also `create_new`, with mode
+//! 0600) and read with `O_NOFOLLOW`, so a planted link is never followed. A path named in the
+//! configuration is used as given.
+//!
 //! Every message this crate produces is fixed text: a path, a URL or a configuration value never
 //! reaches the line `health` prints.
 
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -96,6 +103,8 @@ pub enum Beat {
 #[derive(Debug)]
 pub struct Heartbeat {
     path: PathBuf,
+    /// Whether the directory is the default private one, which this crate creates and checks.
+    private_dir: bool,
     failing: AtomicBool,
 }
 
@@ -104,24 +113,64 @@ impl Heartbeat {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
+            private_dir: false,
             failing: AtomicBool::new(false),
         }
     }
 
-    /// The path a service uses when its configuration names none: `/tmp/bezent-<service>.health`.
-    /// A task that mounts its root file system read-only names a writable path in the configuration.
-    pub fn default_path(service: &str) -> PathBuf {
-        PathBuf::from(format!("/tmp/bezent-{service}.health"))
+    /// The directory a service uses when its configuration names no path: `/tmp/bezent-<uid>`, of
+    /// the running user, so another user's files never share it.
+    pub fn default_dir() -> PathBuf {
+        PathBuf::from(format!("/tmp/bezent-{}", effective_uid()))
     }
 
-    /// The heartbeat at the configured path, or at [`Heartbeat::default_path`].
+    /// The path a service uses when its configuration names none:
+    /// `/tmp/bezent-<uid>/<service>.health`, in a private directory ([`Heartbeat::default_dir`]).
+    /// A task that mounts its root file system read-only names a writable path in the configuration.
+    pub fn default_path(service: &str) -> PathBuf {
+        Self::default_dir().join(format!("{service}.health"))
+    }
+
+    /// The heartbeat at the configured path, or at [`Heartbeat::default_path`] in its private
+    /// directory.
     pub fn configured(path: Option<&Path>, service: &str) -> Self {
-        Self::new(path.map_or_else(|| Self::default_path(service), Path::to_path_buf))
+        match path {
+            Some(path) => Self::new(path),
+            None => Self {
+                private_dir: true,
+                ..Self::new(Self::default_path(service))
+            },
+        }
+    }
+
+    /// Creates the default private directory (0700) if it is missing, and refuses one that is not a
+    /// directory (a link included) of the running user without group or other access. Nothing to do
+    /// for a configured path.
+    fn ensure_dir(&self) -> io::Result<()> {
+        if !self.private_dir {
+            return Ok(());
+        }
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let dir = Self::default_dir();
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let meta = std::fs::symlink_metadata(&dir)?;
+        if !meta.is_dir() || meta.uid() != effective_uid() || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the heartbeat directory is not private to this user",
+            ));
+        }
+        Ok(())
     }
 
     /// Removes an earlier run's file, and any temporary file a beat of it left. Call it at start,
     /// before the first beat. A file that is not there is not an error.
     pub fn reset(&self) -> io::Result<()> {
+        self.ensure_dir()?;
         if let (Some(dir), Some(name)) = (self.path.parent(), self.path.file_name()) {
             let prefix = format!("{}.", name.to_string_lossy());
             let dir = if dir.as_os_str().is_empty() {
@@ -152,6 +201,7 @@ impl Heartbeat {
     /// [`Heartbeat::beat`], dated `when`. Written to a temporary file in the same directory and
     /// renamed over the beat, so a reader never sees half of one.
     pub fn beat_at(&self, when: SystemTime) -> io::Result<()> {
+        self.ensure_dir()?;
         let secs = when.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let mut name = self.path.file_name().unwrap_or_default().to_owned();
         name.push(format!(
@@ -160,7 +210,17 @@ impl Heartbeat {
             TEMPORARY.fetch_add(1, Ordering::Relaxed)
         ));
         let temp = self.path.with_file_name(name);
-        let written = std::fs::write(&temp, format!("{secs}\n"))
+        // A new file only (`O_EXCL`), never through a link (`O_NOFOLLOW`), readable by its owner.
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&temp)
+            .and_then(|mut file| {
+                use std::io::Write;
+                file.write_all(format!("{secs}\n").as_bytes())
+            })
             .and_then(|()| std::fs::rename(&temp, &self.path));
         if written.is_err() {
             let _ = std::fs::remove_file(&temp);
@@ -187,7 +247,15 @@ impl Heartbeat {
 
     /// [`Heartbeat::check`] at a given time.
     pub fn check_at(&self, max_age: Duration, now: SystemTime) -> Result<(), Unhealthy> {
-        let text = std::fs::read_to_string(&self.path).map_err(|_| Unhealthy::NoHeartbeat)?;
+        let text = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&self.path)
+            .and_then(|mut file| {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut file, &mut text).map(|_| text)
+            })
+            .map_err(|_| Unhealthy::NoHeartbeat)?;
         let secs: u64 = text.trim().parse().map_err(|_| Unhealthy::NoHeartbeat)?;
         let beat = UNIX_EPOCH + Duration::from_secs(secs);
         let age = match now.duration_since(beat) {
@@ -203,6 +271,11 @@ impl Heartbeat {
         }
         Ok(())
     }
+}
+
+/// The user the process runs as.
+fn effective_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
 /// How long a pass of a polling service may take between beats, from its poll interval: three

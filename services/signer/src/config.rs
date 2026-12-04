@@ -173,7 +173,7 @@ pub struct Config {
     #[serde(default)]
     pub statement_key: Option<String>,
     /// The liveness file the running signer rewrites and `bezent-signer health` reads (issue #61).
-    /// Left out, `/tmp/bezent-signer.health`; a task whose root file system is read-only names a
+    /// Left out, `/tmp/bezent-<uid>/signer.health`; a task whose root file system is read-only names a
     /// writable path here.
     #[serde(default)]
     pub health_file: Option<PathBuf>,

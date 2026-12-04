@@ -83,8 +83,10 @@ own check.
 ## The liveness file
 
 Each service takes an optional `health_file` in its configuration (TOML for the core and the endpoints,
-JSON for the signer). Left out, it is `/tmp/bezent-<service>.health`, which exists in the images
-and is writable by their users. A task definition that sets `readonlyRootFilesystem` must mount a
+JSON for the signer). Left out, it is `/tmp/bezent-<uid>/<service>.health`: the service creates the directory (mode 0700) in
+`/tmp`, which exists in the images and is writable by their users, and refuses one that is not a directory
+of its own user with no group or other access. Files are created with `O_NOFOLLOW` and read the same way.
+A path named in `health_file` is used as given. A task definition that sets `readonlyRootFilesystem` must mount a
 writable volume and name a path on it as `health_file`. A relative path is resolved against the configuration file's directory, like the other path fields.
 `health_file` must not be a single-file bind mount: a beat is written to a temporary file beside it and
 renamed over it, which a bind-mounted file cannot take. Mount a directory and name a file in it. The
