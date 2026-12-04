@@ -652,7 +652,6 @@ pub(crate) async fn deposit(
     who.require(Grant::Deposit)?;
     let request = request.canonical()?;
     let c = request.coordinate.parse()?;
-    let _permit = app.permit()?;
     let mut tx = app.pool().begin().await?;
     let reference = request.request_reference.as_str();
     let intake_id = match record(&mut tx, &who.name, "deposit", reference, &request).await? {
@@ -787,7 +786,6 @@ pub(crate) async fn deposit_conversion(
     who.require(Grant::Deposit)?;
     let request = request.canonical()?;
     let c = request.conversion_output.parse()?;
-    let _permit = app.permit()?;
     let mut tx = app.pool().begin().await?;
     let reference = request.request_reference.as_str();
     let intake_id = match record(&mut tx, &who.name, "deposit", reference, &request).await? {
@@ -1028,7 +1026,6 @@ pub(crate) async fn refund(
     who.require(Grant::Refund)?;
     let request = request.canonical()?;
     let c = request.coordinate.parse()?;
-    let _permit = app.permit()?;
     let mut tx = app.pool().begin().await?;
     let reference = request.request_reference.as_str();
     let intake_id = match record(&mut tx, &who.name, "refund", reference, &request).await? {
@@ -1121,7 +1118,6 @@ pub(crate) async fn withdrawal_extras(
 ) -> Answer {
     who.require(Grant::Withdrawal)?;
     let request = request.canonical()?;
-    let _permit = app.permit()?;
     let mut tx = app.pool().begin().await?;
     let reference = request.request_reference.as_str();
     let intake_id = match record(&mut tx, &who.name, "withdrawal", reference, &request).await? {

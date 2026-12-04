@@ -100,3 +100,74 @@ fn t_002_01_the_committed_openapi_document_is_generated_from_the_code() {
          `cargo run -p bezent-ingress -- openapi > services/ingress/openapi.json`"
     );
 }
+
+/// Issue #166: the request surface's listener is bounded like the public one: a head that never
+/// finishes is closed after the header-read timeout, and a connection beyond the bound is answered
+/// `ERR-Overloaded` and closed.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn issue_166_the_request_listener_bounds_slow_heads_and_connections(pool: PgPool) {
+    use std::time::Duration;
+    seed(&pool).await;
+    let app = App::new(
+        service_pool(&pool).await,
+        Limits {
+            max_in_flight: 4,
+            log_page: 10,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let bounds = bezent_ingress::public::ListenerBounds {
+        header_read_timeout: Duration::from_millis(300),
+        idle_timeout: Duration::from_secs(60),
+        connection_timeout: Duration::from_secs(30),
+        max_connections: 2,
+    };
+    let router = bezent_ingress::router_with(app, Duration::from_secs(5));
+    let server = tokio::spawn(bezent_ingress::public::serve(
+        listener, router, bounds, stopped,
+    ));
+
+    // A head that never finishes is closed, not held.
+    let mut slow = TcpStream::connect(address).await.unwrap();
+    slow.write_all(b"GET /health HTTP/1.1\r\nhost: x\r\n")
+        .await
+        .unwrap();
+    let mut rest = String::new();
+    let started = std::time::Instant::now();
+    let _ = tokio::time::timeout(Duration::from_secs(10), slow.read_to_string(&mut rest)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the head was held"
+    );
+
+    // Two connections held open fill the bound; a third is refused.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut c = TcpStream::connect(address).await.unwrap();
+        c.write_all(b"GET /health HTTP/1.1\r\nhost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buffer = [0u8; 1024];
+        let n = c.read(&mut buffer).await.unwrap();
+        assert!(buffer[..n].starts_with(b"HTTP/1.1 200"));
+        held.push(c);
+    }
+    let mut third = TcpStream::connect(address).await.unwrap();
+    third
+        .write_all(b"GET /health HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut got = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), third.read_to_string(&mut got)).await;
+    assert!(got.starts_with("HTTP/1.1 503"), "{got}");
+
+    drop(held);
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("the listener stops")
+        .unwrap()
+        .unwrap();
+}
