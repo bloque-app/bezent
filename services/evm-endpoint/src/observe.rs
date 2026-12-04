@@ -19,25 +19,44 @@
 //!
 //! **Contiguous ranges** (`REQ-OB-3`, `AC-D2.3`): each step reads from the watermark to the final
 //! point in ranges of at most `max_range` blocks, and records each range with its observations in
-//! one transaction. A range that cannot be read (a provider's error, the providers disagreeing on
-//! its logs or its hashes, a removed log) is recorded as a **gap** and the step stops there; the
-//! next step reads it again, which is how the gap is filled from history. The store refuses a read
-//! range that starts past the watermark, so nothing moves past a gap.
+//! one transaction. A range that cannot be read (a provider's error or cap, the providers
+//! disagreeing on its logs or its hashes, a removed log) is read again in halves, down to one
+//! block; each range read doubles the next one's size back up to `max_range`. Only a block that
+//! cannot be read alone is recorded as a **gap**, and the step stops there; the next step reads it
+//! again, which is how the gap is filled from history. The store refuses a read range that starts
+//! past the watermark, so nothing moves past a gap.
+//!
+//! **Only what no stranger can multiply holds the watermark** (GHSA-36gm-47hq-pfx7): the queries
+//! the watermark waits for name their contracts, the admitted origin tokens and the admitted
+//! convertibles (their `Transfer`s to and from the vault), the directing contracts and the admitted
+//! tokens (`Directed`, `Upgraded`). The emitter is anyone's to call, so its `Reference`s are taken
+//! there only from the receipts of the transactions in which the vault sent a watched token, which
+//! is all a payout's pairing (`INV-14`) and a proof (F-009 NOTES 13) look at.
+//!
+//! **Other tokens** (`REQ-IN-6`): a token that is not watched still reaches the vault, and is an
+//! unassociated arrival a refund may name. Its `Transfer`s to the vault (not those of nothing), and
+//! the emitter's bare `Reference`s, are read by a stream of their own, up to the watermark and
+//! never past it, recorded in `other_token_ranges` (migration 0151), never in `observation_ranges`.
+//! A block it cannot read alone is a gap there, which it passes and tries again an hour later:
+//! nothing in it holds the watermark, an arrival of an admitted token, or a proof. Each step reads
+//! at most `max_ranges_per_step` of its ranges and one `max_range`'s halvings, after the
+//! watermark's walk. A `Transfer` from the vault of a token that is not watched is not read: bezent
+//! never moves one, and anyone can emit one.
 //!
 //! **What is observed** (one observation per log, at its coordinate, recorded once, `INV-10`):
 //!
 //! | Event | Log | Meaning |
 //! |---|---|---|
 //! | `Arrival` | an admitted origin token's `Transfer` into the vault | waits unassociated until a deposit names it (`REQ-IN-3`) |
-//! | `Conversion` | the origin token's `Transfer` into the vault from a declared pool, in a transaction where the vault paid that pool's convertible | the converted output, with both amounts (`REQ-CV-2`) |
+//! | `Conversion` | the origin token's `Transfer` into the vault from a declared pool, in a transaction where the vault paid that pool's convertible, amount above zero | the converted output, with both amounts (`REQ-CV-2`) |
 //! | `ConversionInput` | the vault's `Transfer` of a convertible to its declared pool, in such a transaction | the conversion's input |
 //! | `ConvertibleArrival` | an admitted convertible's `Transfer` into the vault | itemised, never reserve (`REQ-CV-4`) |
-//! | `OtherArrival` | any other token's `Transfer` into the vault | unassociated, with an owner (`REQ-IN-6`) |
+//! | `OtherArrival` | any other token's `Transfer` into the vault, amount above zero (read apart: "Other tokens") | unassociated, with an owner (`REQ-IN-6`) |
 //! | `DirectedArrival` | an admitted origin token's `Transfer` into the vault, **immediately** followed in the same transaction by a declared directing contract's `Directed` log naming the same sender and amount (F-018, `AC-A6.6`) | one observation at the `Transfer`'s coordinate, never also an `Arrival`; sender, amount, and in the detail the issuing network's recipient and the refund address the caller named (`d-refund-dest-swaps`) |
 //! | `UnpairedDirection` | a declared directing contract's `Directed` log with no such `Transfer` before it | an anomaly: recorded at the log, never an arrival, never bindable |
 //! | `TokenUpgraded` | an admitted origin token's `Upgraded(address)` (EIP-1967): its implementation changed (F-018, T-018-11) | recorded at the log with the token and the new implementation, never a movement, never bindable; the core pages it |
 //! | `Payout` | the vault's `Transfer` of an origin token, amount above zero, to an address that is not the vault, **immediately** followed in the same transaction by the emitter's `Reference` | a payout leg: reference, token, amount, sender and recipient from the transfer (`INV-14`, `AC-C1.3`; F-008 NOTES) |
-//! | `Outflow`, `ZeroTransfer`, `SelfTransfer` | any other `Transfer` out of the vault | never a payout; a self transfer has no `recipient` column (it is in the detail), so no deposit can bind it |
+//! | `Outflow`, `ZeroTransfer`, `SelfTransfer` | any other `Transfer` out of the vault; a `ZeroTransfer` also a watched token's `Transfer` of nothing into the vault (F-009 NOTES, N4) | never a payout, never an arrival; a self transfer and a zero transfer have no `recipient` column (it is in the detail), so no deposit can bind them |
 //! | `UnpairedReference` | an emitter's `Reference` not paired as above (a bare emit) | never a payout |
 //! | `UndecodedTransfer` | a `Transfer` topic at the vault that is not an ERC-20 transfer | recorded, never a movement |
 //!
@@ -46,7 +65,7 @@
 //! domain (`u128`) is recorded with no amount and its text in the detail, for the same reason. The
 //! endpoint decides nothing: it writes no transfer state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alloy::primitives::{Address, B256, U256};
 use serde_json::{Value, json};
@@ -140,6 +159,21 @@ fn amount_text(v: U256) -> Option<String> {
 }
 
 impl Watch<'_> {
+    /// The tokens the watermark reads the `Transfer`s of: the admitted origin tokens and the
+    /// admitted convertibles, sorted. Any other token's are read apart ([`Follower::step`]).
+    pub fn watched_tokens(&self) -> Vec<Address> {
+        let mut tokens: Vec<Address> = self
+            .declarations
+            .tokens
+            .keys()
+            .copied()
+            .chain(self.convertibles.iter().map(|(t, _)| *t))
+            .collect();
+        tokens.sort();
+        tokens.dedup();
+        tokens
+    }
+
     fn pool_of(&self, convertible: Address) -> Option<Address> {
         self.convertibles
             .iter()
@@ -157,13 +191,16 @@ impl Watch<'_> {
                     .flatten()
             })
             .collect();
-        // The pools this transaction paid a convertible to, and the convertibles they took.
+        // The pools this transaction paid a convertible to, and the convertibles they took. A
+        // payment of nothing is none: anyone can make the vault's token emit a `transferFrom` of
+        // zero, and it would make a donation from the pool look like a conversion's output
+        // (GHSA-36gm-47hq-pfx7).
         let paid: Vec<(Address, Address)> = logs
             .iter()
             .zip(&transfers)
             .filter_map(|(l, t)| {
-                let (from, to, _) = (*t)?;
-                (from == self.vault && self.pool_of(l.address) == Some(to))
+                let (from, to, value) = (*t)?;
+                (from == self.vault && !value.is_zero() && self.pool_of(l.address) == Some(to))
                     .then_some((to, l.address))
             })
             .collect();
@@ -349,6 +386,13 @@ impl Watch<'_> {
                 o.recipient = None;
                 o.detail["to"] = json!(spell(self, to));
                 "SelfTransfer"
+            } else if to == self.vault && value.is_zero() {
+                // Nothing arrived either (F-009 NOTES, N4): anyone can make a token emit a
+                // `Transfer` of zero to the vault. Never an arrival, and, as a self transfer, no
+                // `recipient` column, so no deposit or refund can bind it.
+                o.recipient = None;
+                o.detail["to"] = json!(spell(self, to));
+                "ZeroTransfer"
             } else if to == self.vault {
                 if let Some(&(d, recipient, refund)) = pair_of.get(&i) {
                     // F-018: a directed arrival, at this transfer's coordinate, and not an
@@ -535,6 +579,17 @@ impl<R: Rpc> Follower<'_, R> {
                 );
             }
         }
+        let step = self.walk(&head).await?;
+        self.step_other(&head).await?;
+        Ok(step)
+    }
+
+    /// Reads from the watermark towards `head`, range by range; a range that fails is read again
+    /// in halves, down to one block, and only a block that cannot be read alone is a gap
+    /// (GHSA-36gm-47hq-pfx7). Each range read doubles the next one's size, back up to
+    /// `max_range`. At most `max_ranges_per_step` ranges are recorded, so the failed reads of one
+    /// walk are at most that many plus the halvings of one `max_range`.
+    async fn walk(&self, head: &Header) -> Result<Step, sqlx::Error> {
         let watermark = store::watermark(self.pool, self.network).await?;
         let mut next = watermark.map_or(self.start_block, |w| w + 1);
         if next > head.number {
@@ -542,14 +597,28 @@ impl<R: Rpc> Follower<'_, R> {
                 watermark: watermark.unwrap_or(head.number),
             });
         }
-        let (first, mut recorded, mut ranges) = (next, 0, 0);
+        let full = self.max_range.max(1);
+        let (first, mut recorded, mut ranges, mut size) = (next, 0, 0, full);
         while next <= head.number && ranges < self.max_ranges_per_step.max(1) {
-            let last = head.number.min(next.saturating_add(self.max_range - 1));
+            let last = head.number.min(next.saturating_add(size - 1));
             match self.read_range(next, last).await {
                 Ok(found) => {
-                    recorded += self.record_read(next, last, &head, &found).await?;
+                    recorded += self
+                        .record_read(Ranges::Watermark, next, last, head, &found)
+                        .await?;
                     next = last + 1;
                     ranges += 1;
+                    size = size.saturating_mul(2).min(full);
+                }
+                Err(reason) if last > next => {
+                    tracing::debug!(
+                        network = self.network,
+                        first = next,
+                        last,
+                        reason = %reason,
+                        "REQ-OB-3: a range could not be read; reading it again in halves"
+                    );
+                    size = (last - next).div_ceil(2);
                 }
                 Err(reason) => {
                     tracing::warn!(
@@ -557,9 +626,9 @@ impl<R: Rpc> Follower<'_, R> {
                         first = next,
                         last,
                         reason = %reason,
-                        "REQ-OB-3: a range could not be read; recorded as a gap, to be filled before anything after it"
+                        "REQ-OB-3: a block could not be read; recorded as a gap, to be filled before anything after it"
                     );
-                    store::record_gap(self.pool, self.network, next, last, &head, &reason).await?;
+                    store::record_gap(self.pool, self.network, next, last, head, &reason).await?;
                     return Ok(Step::Gap {
                         first: next,
                         last,
@@ -576,32 +645,146 @@ impl<R: Rpc> Follower<'_, R> {
         })
     }
 
-    /// The vault's logs in blocks `first` to `last`, the same from both providers, each at the
-    /// hash both give for its block, classified. Any failure is the range's gap reason.
+    /// The other tokens' stream (module documentation, "Other tokens"): from where it stopped to
+    /// the watermark, in ranges recorded in `other_token_ranges`, never in `observation_ranges`.
+    /// A range that fails is halved down to one block; a block that cannot be read alone is
+    /// recorded as a gap there and passed. An open gap whose last try is an hour old is tried once
+    /// first. A step reads at most `max_ranges_per_step` ranges, and stops after one `max_range`'s
+    /// halvings of failed reads, so a block no provider answers costs a bounded number of reads
+    /// once. Nothing here fails the step but the store.
+    async fn step_other(&self, head: &Header) -> Result<(), sqlx::Error> {
+        let Some(top) = store::watermark(self.pool, self.network)
+            .await?
+            .map(|w| w.min(head.number))
+        else {
+            return Ok(());
+        };
+        if let Some((first, last)) = store::other_gap_to_retry(self.pool, self.network).await? {
+            match self.read_other_range(first, last).await {
+                Ok(found) => {
+                    self.record_other(first, last, head, found).await?;
+                }
+                Err(reason) => {
+                    store::record_other_gap(self.pool, self.network, first, last, head, &reason)
+                        .await?;
+                }
+            }
+        }
+        let mut next = store::other_frontier(self.pool, self.network)
+            .await?
+            .map_or(self.start_block, |w| w + 1);
+        let full = self.max_range.max(1);
+        let (mut size, mut ranges, mut failures) = (full, 0, 0);
+        while next <= top && ranges < self.max_ranges_per_step.max(1) && failures <= halvings(full)
+        {
+            let last = top.min(next.saturating_add(size - 1));
+            match self.read_other_range(next, last).await {
+                Ok(found) => {
+                    self.record_other(next, last, head, found).await?;
+                    next = last + 1;
+                    ranges += 1;
+                    size = size.saturating_mul(2).min(full);
+                }
+                Err(_) if last > next => {
+                    failures += 1;
+                    size = (last - next).div_ceil(2);
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        network = self.network,
+                        block = next,
+                        reason = %reason,
+                        "REQ-IN-6: the other tokens' transfers to the vault in a block could not be read; \
+                         recorded as a gap of their own, tried again later; the watermark is not held"
+                    );
+                    store::record_other_gap(self.pool, self.network, next, last, head, &reason)
+                        .await?;
+                    failures += 1;
+                    next = last + 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records an other tokens' range, without the references a `Payout` already holds.
+    async fn record_other(
+        &self,
+        first: u64,
+        last: u64,
+        head: &Header,
+        mut found: Vec<Observed>,
+    ) -> Result<usize, sqlx::Error> {
+        let paired = store::paired_references(self.pool, self.network, first, last).await?;
+        found.retain(|o| {
+            !(matches!(o.event, "UnpairedReference" | "UndecodedReference")
+                && paired.contains(&(o.log.block_hash.to_vec(), o.log.log_index)))
+        });
+        self.record_read(Ranges::OtherTokens, first, last, head, &found)
+            .await
+    }
+
+    /// The logs `queries` answer in blocks `first` to `last` that `keep` keeps, by block and index.
+    /// A removed log, or one outside the blocks asked for, fails the range.
+    async fn fetch(
+        &self,
+        first: u64,
+        last: u64,
+        queries: &[LogQuery],
+        keep: impl Fn(&Log) -> bool,
+    ) -> Result<BTreeMap<(u64, u64), Log>, String> {
+        let mut logs: BTreeMap<(u64, u64), Log> = BTreeMap::new();
+        for q in queries {
+            for l in self.pair.logs(q).await.map_err(|e| e.to_string())? {
+                if l.removed {
+                    return Err(format!(
+                        "REQ-OB-2: log {} of block {} is marked removed below the final point",
+                        l.log_index, l.block_number
+                    ));
+                }
+                if !(first..=last).contains(&l.block_number) {
+                    return Err(format!(
+                        "a log of block {} answers a query for blocks {first} to {last}",
+                        l.block_number
+                    ));
+                }
+                if keep(&l) {
+                    logs.insert((l.block_number, l.log_index), l);
+                }
+            }
+        }
+        Ok(logs)
+    }
+
+    /// The vault's logs in blocks `first` to `last` that the watermark waits for, the same from
+    /// both providers, each at the hash both give for its block, classified. Any failure is the
+    /// range's gap reason.
+    ///
+    /// Only logs no stranger can multiply are asked for (GHSA-36gm-47hq-pfx7): the watched tokens'
+    /// `Transfer`s to and from the vault ([`Watch::watched_tokens`]), the directing contracts'
+    /// `Directed`, the admitted tokens' `Upgraded`, and the emitter's `Reference`s **of the
+    /// transactions in which the vault sent a watched token**, from those transactions' receipts.
+    /// Anyone can call the emitter, so its other `Reference`s are read with the other tokens.
     pub async fn read_range(&self, first: u64, last: u64) -> Result<Vec<Observed>, String> {
         let w = &self.watch;
         let vault = w.vault.into_word();
-        let queries = [
-            LogQuery {
+        let watched = w.watched_tokens();
+        let mut queries = Vec::new();
+        if !watched.is_empty() {
+            // Never with an empty address list, which asks for every contract's logs.
+            queries.push(LogQuery {
                 from: first,
                 to: last,
-                address: vec![],
+                address: watched.clone(),
                 topics: vec![Some(TRANSFER_TOPIC), None, Some(vault)],
-            },
-            LogQuery {
+            });
+            queries.push(LogQuery {
                 from: first,
                 to: last,
-                address: vec![],
+                address: watched,
                 topics: vec![Some(TRANSFER_TOPIC), Some(vault)],
-            },
-            LogQuery {
-                from: first,
-                to: last,
-                address: vec![w.emitter],
-                topics: vec![Some(REFERENCE_TOPIC)],
-            },
-        ];
-        let mut queries = queries.to_vec();
+            });
+        }
         if !w.directing.is_empty() {
             // F-018: the directing contracts' `Directed` logs, and only when any is declared.
             queries.push(LogQuery {
@@ -621,24 +804,89 @@ impl<R: Rpc> Follower<'_, R> {
                 topics: vec![Some(UPGRADED_TOPIC)],
             });
         }
-        let mut logs: BTreeMap<(u64, u64), Log> = BTreeMap::new();
-        for q in &queries {
-            for l in self.pair.logs(q).await.map_err(|e| e.to_string())? {
-                if l.removed {
-                    return Err(format!(
-                        "REQ-OB-2: log {} of block {} is marked removed below the final point",
-                        l.log_index, l.block_number
-                    ));
+        let mut logs = self.fetch(first, last, &queries, |_| true).await?;
+        // The transactions in which the vault sent value: a payout, an outflow, a conversion's
+        // input. Their references pair a payout (`INV-14`) and keep a proof unknown (F-009
+        // NOTES 13), so all of them are read, from each one's receipt.
+        let sent: BTreeSet<(u64, u64, B256)> = logs
+            .values()
+            .filter_map(|l| {
+                let (from, _, value) = (l.topics.first() == Some(&TRANSFER_TOPIC))
+                    .then(|| evm::decode_transfer(&l.topics, &l.data))
+                    .flatten()?;
+                (from == w.vault && !value.is_zero()).then_some((
+                    l.block_number,
+                    l.tx_index,
+                    l.tx_hash,
+                ))
+            })
+            .collect();
+        for (n, index, hash) in sent {
+            let Some(tx_logs) = self
+                .pair
+                .receipt_logs(hash)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                return Err(format!(
+                    "the receipt of {hash} is missing below the final point"
+                ));
+            };
+            for l in tx_logs {
+                if !(l.address == w.emitter && l.topics.first() == Some(&REFERENCE_TOPIC)) {
+                    continue;
                 }
-                if !(first..=last).contains(&l.block_number) {
+                if l.removed || l.block_number != n || l.tx_index != index || l.tx_hash != hash {
                     return Err(format!(
-                        "a log of block {} answers a query for blocks {first} to {last}",
-                        l.block_number
+                        "the receipt of {hash} carries log {} of block {}, not of its \
+                         transaction in block {n}",
+                        l.log_index, l.block_number
                     ));
                 }
                 logs.insert((l.block_number, l.log_index), l);
             }
         }
+        self.assemble(logs).await
+    }
+
+    /// The vault's logs in blocks `first` to `last` that the watermark does not wait for
+    /// (module documentation, "Other tokens"): the `Transfer`s to the vault of any token that is
+    /// not watched, but those of nothing, and the emitter's `Reference`s, checked and classified
+    /// as [`Follower::read_range`]'s are.
+    pub async fn read_other_range(&self, first: u64, last: u64) -> Result<Vec<Observed>, String> {
+        let w = &self.watch;
+        let watched = w.watched_tokens();
+        let queries = [
+            LogQuery {
+                from: first,
+                to: last,
+                address: vec![],
+                topics: vec![Some(TRANSFER_TOPIC), None, Some(w.vault.into_word())],
+            },
+            LogQuery {
+                from: first,
+                to: last,
+                address: vec![w.emitter],
+                topics: vec![Some(REFERENCE_TOPIC)],
+            },
+        ];
+        let logs = self
+            .fetch(first, last, &queries, |l| {
+                if l.address == w.emitter && l.topics.first() == Some(&REFERENCE_TOPIC) {
+                    return true;
+                }
+                // A watched token's are the watermark's; a transfer of nothing carries nothing.
+                !watched.contains(&l.address)
+                    && !matches!(evm::decode_transfer(&l.topics, &l.data),
+                                 Some((_, _, value)) if value.is_zero())
+            })
+            .await?;
+        self.assemble(logs).await
+    }
+
+    /// `logs`, each at the hash both providers give for its block, grouped by transaction and
+    /// classified.
+    async fn assemble(&self, logs: BTreeMap<(u64, u64), Log>) -> Result<Vec<Observed>, String> {
         // REQ-OB-2: each log's block still has the hash it reports, as both providers give it.
         let mut headers: BTreeMap<u64, Header> = BTreeMap::new();
         for &(n, _) in logs.keys() {
@@ -674,16 +922,17 @@ impl<R: Rpc> Follower<'_, R> {
                     "two transaction hashes at one transaction index of block {n}"
                 ));
             }
-            out.extend(w.classify(&tx_logs, headers[&n].timestamp));
+            out.extend(self.watch.classify(&tx_logs, headers[&n].timestamp));
         }
         Ok(out)
     }
 
-    /// Records blocks `first` to `last` as read under `head`, with their observations, each
-    /// final, in one transaction. An observation already recorded at its coordinate is not
-    /// recorded again (`INV-10`). Returns how many were new.
+    /// Records blocks `first` to `last` as read under `head`, in `ranges`, with their
+    /// observations, each final, in one transaction. An observation already recorded at its
+    /// coordinate is not recorded again (`INV-10`). Returns how many were new.
     async fn record_read(
         &self,
+        ranges: Ranges,
         first: u64,
         last: u64,
         head: &Header,
@@ -727,10 +976,11 @@ impl<R: Rpc> Follower<'_, R> {
                 .await?;
             }
         }
-        sqlx::query(
-            "INSERT INTO observation_ranges (network, first_block, last_block, outcome, \
+        sqlx::query(&format!(
+            "INSERT INTO {} (network, first_block, last_block, outcome, \
                final_block_number, final_block_hash) VALUES ($1, $2, $3, 'read', $4, $5)",
-        )
+            ranges.table()
+        ))
         .bind(self.network)
         .bind(i64_of(first)?)
         .bind(i64_of(last)?)
@@ -741,4 +991,27 @@ impl<R: Rpc> Follower<'_, R> {
         tx.commit().await?;
         Ok(new)
     }
+}
+
+/// Where a range read is recorded.
+#[derive(Clone, Copy, Debug)]
+enum Ranges {
+    /// `observation_ranges`: the watermark's.
+    Watermark,
+    /// `other_token_ranges` (migration 0151): the other tokens' stream, never the watermark's.
+    OtherTokens,
+}
+
+impl Ranges {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Watermark => "observation_ranges",
+            Self::OtherTokens => "other_token_ranges",
+        }
+    }
+}
+
+/// How many times a range of `size` blocks halves before one block is left, at most.
+fn halvings(size: u64) -> u64 {
+    u64::from(64 - size.max(1).saturating_sub(1).leading_zeros())
 }

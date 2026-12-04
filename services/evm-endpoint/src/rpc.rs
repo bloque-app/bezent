@@ -221,6 +221,9 @@ pub trait Rpc {
     async fn block_transactions(&self, number: u64) -> Result<Option<(Header, Vec<Tx>)>, RpcError>;
     /// `eth_getTransactionReceipt`.
     async fn receipt(&self, hash: B256) -> Result<Option<Receipt>, RpcError>;
+    /// The logs of `eth_getTransactionReceipt`: one transaction's logs, which no other
+    /// transaction can add to (GHSA-36gm-47hq-pfx7). `None` if the provider has no such receipt.
+    async fn receipt_logs(&self, hash: B256) -> Result<Option<Vec<Log>>, RpcError>;
     /// `eth_call` at `at`.
     async fn call(&self, call: &Call, at: At) -> Result<Bytes, CallError>;
     /// `eth_estimateGas` at the latest block.
@@ -260,6 +263,9 @@ impl<T: Rpc> Rpc for &T {
     }
     async fn receipt(&self, hash: B256) -> Result<Option<Receipt>, RpcError> {
         (**self).receipt(hash).await
+    }
+    async fn receipt_logs(&self, hash: B256) -> Result<Option<Vec<Log>>, RpcError> {
+        (**self).receipt_logs(hash).await
     }
     async fn call(&self, call: &Call, at: At) -> Result<Bytes, CallError> {
         (**self).call(call, at).await
@@ -608,6 +614,20 @@ impl Rpc for Http {
         parse_receipt(&v)
             .map(Some)
             .ok_or_else(|| self.bad("eth_getTransactionReceipt", "receipt"))
+    }
+
+    async fn receipt_logs(&self, hash: B256) -> Result<Option<Vec<Log>>, RpcError> {
+        let v = self
+            .read("eth_getTransactionReceipt", json!([hash]))
+            .await?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        v["logs"]
+            .as_array()
+            .and_then(|logs| logs.iter().map(parse_log).collect::<Option<Vec<_>>>())
+            .map(Some)
+            .ok_or_else(|| self.bad("eth_getTransactionReceipt", "logs"))
     }
 
     async fn call(&self, call: &Call, at: At) -> Result<Bytes, CallError> {

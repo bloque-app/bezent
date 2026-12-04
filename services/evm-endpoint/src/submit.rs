@@ -610,9 +610,11 @@ impl<R: Rpc> Submitter<'_, R> {
         })
     }
 
-    /// `maxFeePerGas` and `maxPriorityFeePerGas`: twice the higher base fee plus the higher
-    /// priority fee, capped by the declared bound; above a cancel's `floor` by an eighth (a
-    /// replacement must pay more). `Ok(Err(..))` when the bound cannot pay the network's fee.
+    /// `maxFeePerGas` and `maxPriorityFeePerGas`: twice the higher base fee plus the lower
+    /// priority fee ([`crate::pair::Pair::priority_fee`]), capped by the declared bound; above a
+    /// cancel's `floor` by an eighth (a replacement must pay more). `Ok(Err(..))` when the bound
+    /// cannot pay the network's fee. `Err(..)` when a fee is unknown (a provider failed, or the two
+    /// priority fees are far apart): nothing is prepared, and no dry run is recorded as failed.
     async fn fees(
         &self,
         floor: Option<(u128, u128)>,
@@ -626,7 +628,7 @@ impl<R: Rpc> Submitter<'_, R> {
                 .ok_or("no latest block")?;
             base = base.max(h.base_fee.unwrap_or(0));
         }
-        let mut priority = self.pair.priority_fee().await.map_err(read_err)?;
+        let mut priority = self.pair.priority_fee(base).await.map_err(read_err)?;
         let mut max_fee = base.saturating_mul(2).saturating_add(priority);
         if let Some((f, p)) = floor {
             priority = priority.max(p.saturating_add(p / 8).saturating_add(1));

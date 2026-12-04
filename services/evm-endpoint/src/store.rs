@@ -1,8 +1,10 @@
 // Copyright (c) 2026 Pagos Cube LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the endpoint reads from and writes to the store besides observations: the network's
-//! watermark and gaps (`REQ-OB-3`, `AC-D2.3`), and the final heads it reads under (`REQ-OB-2`,
-//! `INV-16`). Every write is append-only (`F-007`'s tables, migration 0018; `final_heads`, 0014).
+//! watermark and gaps (`REQ-OB-3`, `AC-D2.3`), the other tokens' ranges and gaps, apart from the
+//! watermark (migration 0151), and the final heads it reads under (`REQ-OB-2`, `INV-16`). Every write is append-only (`F-007`'s tables, migration 0018; `final_heads`, 0014).
+
+use std::collections::HashSet;
 
 use sqlx::{PgConnection, PgPool};
 
@@ -165,4 +167,82 @@ pub async fn record_gap(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// How far the other tokens' stream has gone (migration 0151): the last block of its last range,
+/// read or a gap. It moves past a gap, which stays open until a read covers it.
+pub async fn other_frontier(pool: &PgPool, network: &str) -> Result<Option<u64>, sqlx::Error> {
+    let w: Option<i64> =
+        sqlx::query_scalar("SELECT max(last_block) FROM other_token_ranges WHERE network = $1")
+            .bind(network)
+            .fetch_one(pool)
+            .await?;
+    Ok(w.and_then(|w| u64::try_from(w).ok()))
+}
+
+/// The lowest open gap of the other tokens' stream whose last try is an hour old or more.
+pub async fn other_gap_to_retry(
+    pool: &PgPool,
+    network: &str,
+) -> Result<Option<(u64, u64)>, sqlx::Error> {
+    let gap: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT first_block, last_block FROM other_token_gaps \
+         WHERE network = $1 AND NOT filled \
+         GROUP BY first_block, last_block \
+         HAVING max(recorded_at) <= now() - interval '1 hour' \
+         ORDER BY first_block LIMIT 1",
+    )
+    .bind(network)
+    .fetch_optional(pool)
+    .await?;
+    Ok(gap.and_then(|(f, l)| Some((u64::try_from(f).ok()?, u64::try_from(l).ok()?))))
+}
+
+/// Records blocks `first` to `last` as a gap of the other tokens' stream under `head`. Each try
+/// that fails is a row, so the last try's time is known.
+pub async fn record_other_gap(
+    pool: &PgPool,
+    network: &str,
+    first: u64,
+    last: u64,
+    head: &Header,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO other_token_ranges (network, first_block, last_block, outcome, \
+           final_block_number, final_block_hash, reason) VALUES ($1, $2, $3, 'gap', $4, $5, $6)",
+    )
+    .bind(network)
+    .bind(i64_of(first)?)
+    .bind(i64_of(last)?)
+    .bind(i64_of(head.number)?)
+    .bind(head.hash.as_slice())
+    .bind(reason)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The coordinates (block hash, log index) of the references recorded `Payout`s in blocks
+/// `first` to `last` hold: a paired reference is never recorded on its own.
+pub async fn paired_references(
+    pool: &PgPool,
+    network: &str,
+    first: u64,
+    last: u64,
+) -> Result<HashSet<(Vec<u8>, u64)>, sqlx::Error> {
+    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT block_hash, (detail ->> 'reference_log_index')::bigint FROM observations \
+         WHERE network = $1 AND block_number BETWEEN $2 AND $3 \
+           AND detail ->> 'event' = 'Payout' AND detail ? 'reference_log_index'",
+    )
+    .bind(network)
+    .bind(i64_of(first)?)
+    .bind(i64_of(last)?)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(h, i)| Some((h, u64::try_from(i).ok()?)))
+        .collect())
 }

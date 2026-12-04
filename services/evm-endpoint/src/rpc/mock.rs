@@ -30,6 +30,8 @@ struct State {
     priority_fee: u128,
     sent: Vec<Vec<u8>>,
     fail_logs: Option<String>,
+    /// The most logs one `eth_getLogs` answers; more fail the query, as a provider's cap does.
+    max_logs: Option<usize>,
     fail_all: Option<String>,
     fail_balance: Option<String>,
     /// The next reads of `eth_call` and `eth_getBalance` that fail, and with what.
@@ -187,6 +189,17 @@ impl MockChain {
     /// Every `eth_getLogs` fails with `reason` until cleared.
     pub fn fail_logs(&self, reason: Option<&str>) {
         self.state().fail_logs = reason.map(str::to_owned);
+    }
+
+    /// Every `eth_getLogs` answering more than `cap` logs fails, as a provider's result cap does;
+    /// `None` lifts the cap.
+    pub fn max_logs(&self, cap: Option<usize>) {
+        self.state().max_logs = cap;
+    }
+
+    /// What `eth_maxPriorityFeePerGas` answers.
+    pub fn set_priority_fee(&self, fee: u128) {
+        self.state().priority_fee = fee;
     }
 
     /// Every `eth_getBalance` fails with `reason` until cleared; no other read does.
@@ -359,6 +372,9 @@ impl Rpc for MockRpc {
             s.finalized = (s.finalized + by).min(top);
         }
         let mut out: Vec<Log> = s.logs.iter().filter(|l| q.matches(l)).cloned().collect();
+        if let Some(cap) = s.max_logs.filter(|cap| out.len() > *cap) {
+            return Err(RpcError(format!("query returned more than {cap} results")));
+        }
         out.sort();
         Ok(out)
     }
@@ -412,6 +428,19 @@ impl Rpc for MockRpc {
     async fn receipt(&self, hash: B256) -> Result<Option<Receipt>, RpcError> {
         self.chain.check()?;
         Ok(self.chain.state().receipts.get(&hash).copied())
+    }
+
+    async fn receipt_logs(&self, hash: B256) -> Result<Option<Vec<Log>>, RpcError> {
+        self.chain.check()?;
+        let s = self.chain.state();
+        let mut out: Vec<Log> = s
+            .logs
+            .iter()
+            .filter(|l| l.tx_hash == hash)
+            .cloned()
+            .collect();
+        out.sort();
+        Ok((!out.is_empty()).then_some(out))
     }
 
     async fn code(&self, address: Address, _at: At) -> Result<Bytes, RpcError> {

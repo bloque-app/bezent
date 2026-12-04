@@ -383,11 +383,13 @@ async fn s1_inv_8_a_bare_emit_of_the_reference_never_blocks_the_proof(
     let (signed2, _) = f.signed_payout(reference(2), 700).await;
     let h = f.chain.mine();
     let tx = B256::repeat_byte(0x42);
+    // One transaction: its logs carry its index (`transfer_log` takes it from the hash's first
+    // byte), as a receipt does.
     f.chain.log(
         h.number,
         0,
         tx,
-        0,
+        0x42,
         emitter,
         vec![evm::REFERENCE_TOPIC, reference(2)],
         vec![],

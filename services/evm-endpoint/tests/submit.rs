@@ -655,3 +655,61 @@ async fn ac_i1_2_a_signature_of_another_key_pauses_the_bridge(
     assert!(matches!(answer, Submitted::NotSigned(_)), "{answer:?}");
     assert_eq!(f.compromises().await, 1);
 }
+
+/// GHSA-36gm-47hq-pfx7: the priority fee is the lower of the two providers' answers, so one
+/// provider cannot push every payout's fee up to the cap; answers far apart are unknown, so it
+/// cannot push it down to one that never lands either. Unknown prepares nothing: no dry run is
+/// recorded as failed, and a later pass reads again.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_the_priority_fee_is_the_lower_and_a_large_disagreement_is_unknown(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let a = MockChain::new(CHAIN_ID, 5);
+    let b = a.fork();
+    let f = Fixture::with_chains(pool, connect, a, b).await;
+    // Provider b asks twenty times what a asks, far above the base fee: unknown.
+    f.chain_b.set_priority_fee(600_000_000_000);
+    let order = f.order_payout(reference(1), beneficiary(), 700).await;
+    let prepared = f.submitter().prepare(order).await.unwrap();
+    assert!(
+        matches!(&prepared, Prepared::Unavailable(e) if e.contains("priority fee")),
+        "{prepared:?}"
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM prepared_transactions").await,
+        0,
+        "nothing is recorded, not even a failed dry run"
+    );
+    // b asks a third more than a: a's lower fee is the one paid.
+    f.chain_b.set_priority_fee(40_000_000_000);
+    let Prepared::Ready { message, .. } = f.submitter().prepare(order).await.unwrap() else {
+        panic!("not ready");
+    };
+    let tx = evm::decode_signing_payload(&message).unwrap();
+    assert_eq!(tx.max_priority_fee_per_gas, 30_000_000_000);
+    // Twice the base fee plus the lower priority fee, under the cap.
+    assert_eq!(tx.max_fee_per_gas, 2 * 30_000_000_000 + 30_000_000_000);
+}
+
+/// GHSA-36gm-47hq-pfx7: answers more than four times apart are still one fee when they differ
+/// by less than the base fee (a network whose priority fees are tiny), and the lower is taken.
+#[tokio::test]
+async fn ghsa_36gm_priority_fees_apart_by_less_than_the_base_fee_agree_on_the_lower() {
+    use bezent_evm_endpoint::pair::{Pair, Read};
+    use bezent_evm_endpoint::rpc::mock::MockRpc;
+    let (a, b) = (MockChain::new(CHAIN_ID, 1), MockChain::new(CHAIN_ID, 1));
+    let pair = Pair {
+        a: MockRpc::new("a", &a),
+        b: MockRpc::new("b", &b),
+    };
+    a.set_priority_fee(1_000);
+    b.set_priority_fee(50_000);
+    assert_eq!(pair.priority_fee(10_000_000).await, Ok(1_000));
+    assert!(matches!(
+        pair.priority_fee(1_000).await,
+        Err(Read::Disagree(_))
+    ));
+    b.set_priority_fee(4_000);
+    assert_eq!(pair.priority_fee(0).await, Ok(1_000));
+}

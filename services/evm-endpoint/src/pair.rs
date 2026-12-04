@@ -9,7 +9,8 @@
 //! provider that fails is [`Read::Unavailable`], unknown too.
 //!
 //! Only reads that prepare a transaction (fees, the latest nonce, the dry run) are not decisions;
-//! those use both providers where both answer, as each method says. The pair never sends: signed
+//! those use both providers where both answer, as each method says. The priority fee is the lower
+//! of the two, and unknown when they are far apart ([`Pair::priority_fee`]). The pair never sends: signed
 //! transactions go to public nodes only ([`crate::broadcast`], amendment 0023).
 //!
 //! The endpoint holds a [`Pool`] of at least two providers from at least two operators. A pass of
@@ -23,6 +24,10 @@ use std::time::Duration;
 use alloy::primitives::{Address, B256, Bytes, U256};
 
 use crate::rpc::{At, Call, CallError, Header, Log, LogQuery, Receipt, Rpc, RpcError, Tx};
+
+/// How many times apart the two providers' priority fees may be before the fee is unknown
+/// ([`Pair::priority_fee`]).
+pub const FEE_DISAGREEMENT: u128 = 4;
 
 /// Why a cross-checked read has no answer. Either way it is unknown.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,6 +327,13 @@ impl<R: Rpc> Pair<R> {
         self.same(&format!("the receipt of {hash}"), a, b)
     }
 
+    /// One transaction's logs, from its receipt, the same from both.
+    pub async fn receipt_logs(&self, hash: B256) -> Result<Option<Vec<Log>>, Read> {
+        let a = self.a.receipt_logs(hash).await?;
+        let b = self.b.receipt_logs(hash).await?;
+        self.same(&format!("the logs of {hash}"), a, b)
+    }
+
     /// The dry run (PLAN `DEC-3`): `eth_call` at the latest block of each provider. It passes
     /// only if it passes on both; each answer is returned with the block it was made at.
     pub async fn dry_run(&self, call: &Call) -> Result<DryRun, Read> {
@@ -362,13 +374,24 @@ impl<R: Rpc> Pair<R> {
         Ok(Ok(best))
     }
 
-    /// The priority fee: the higher of the two.
-    pub async fn priority_fee(&self) -> Result<u128, Read> {
-        Ok(self
-            .a
-            .priority_fee()
-            .await?
-            .max(self.b.priority_fee().await?))
+    /// The priority fee: the **lower** of the two answers, so one provider cannot raise what every
+    /// payout pays up to the declared cap (GHSA-36gm-47hq-pfx7). Answers more than
+    /// [`FEE_DISAGREEMENT`] times apart, by more than `base` (the base fee the fees are built on),
+    /// are unknown ([`Read::Disagree`]), so one provider cannot lower it to a fee that never lands
+    /// either: nothing is prepared on them, and a later pass reads again.
+    pub async fn priority_fee(&self, base: u128) -> Result<u128, Read> {
+        let a = self.a.priority_fee().await?;
+        let b = self.b.priority_fee().await?;
+        let (low, high) = (a.min(b), a.max(b));
+        if high > low.saturating_mul(FEE_DISAGREEMENT) && high - low > base {
+            return Err(Read::Disagree(format!(
+                "the priority fee: {} answers {a}, {} answers {b} wei per gas, more than \
+                 {FEE_DISAGREEMENT} times apart over a base fee of {base}",
+                self.a.name(),
+                self.b.name()
+            )));
+        }
+        Ok(low)
     }
 }
 

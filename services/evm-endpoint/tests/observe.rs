@@ -152,7 +152,8 @@ async fn req_ob_2_a_log_with_another_hash_than_the_final_block_is_a_gap(
     let Step::Gap { first, reason, .. } = caught_up(&f).await else {
         panic!("not a gap");
     };
-    assert_eq!(first, 1);
+    // The range is read in halves down to the one block that fails (GHSA-36gm-47hq-pfx7).
+    assert_eq!(first, block);
     assert!(reason.contains("REQ-OB-2"), "{reason}");
     assert!(observations(&f).await.is_empty());
     // The provider recovers: the gap is filled, the arrival recorded at the final hash.
@@ -177,7 +178,8 @@ async fn ac_d2_3_a_range_that_cannot_be_read_is_a_visible_gap_filled_before_movi
     let Step::Gap { first, last, .. } = caught_up(&f).await else {
         panic!("not a gap");
     };
-    assert_eq!((first, last), (1, 4));
+    // Halved down to one block before it is a gap (GHSA-36gm-47hq-pfx7).
+    assert_eq!((first, last), (1, 1));
     // The gap is visible and open; nothing past it was read.
     let open = f
         .count("SELECT count(*) FROM observation_gaps WHERE NOT filled")
@@ -653,4 +655,372 @@ async fn amendment_0032_a_step_reads_at_most_the_bounded_ranges_and_the_watermar
         follower.step().await.unwrap(),
         Step::CaughtUp { watermark: 19 }
     );
+}
+
+async fn other_gaps(f: &Fixture) -> Vec<(i64, i64)> {
+    sqlx::query_as(
+        "SELECT DISTINCT first_block, last_block FROM other_token_gaps \
+         WHERE network = 'polygon' AND NOT filled ORDER BY 1",
+    )
+    .fetch_all(&f.admin)
+    .await
+    .unwrap()
+}
+
+/// GHSA-36gm-47hq-pfx7 (`REQ-OB-3`, F-009 NOTES N3): a range a provider will not answer whole (its
+/// result cap) is read again in halves, down to one block, before anything is a gap; the sizes
+/// grow back after. Only a block that cannot be read alone is a gap, filled when it can be.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_req_ob_3_a_range_that_fails_is_split_until_it_reads(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let f = Fixture::new(pool, connect, 3).await;
+    // Blocks 3 and 4 hold two arrivals each: four answers to one query for blocks 1 to 4.
+    for _ in 0..2 {
+        let h = f.chain.mine();
+        for i in 0..2 {
+            transfer_log(
+                &f.chain,
+                h.number,
+                i,
+                tx(h.number as u8 * 10 + i as u8),
+                usdc(),
+                depositor(),
+                vault(),
+                U256::from(100 + i),
+            );
+        }
+    }
+    f.chain.finalize(4);
+    f.chain.max_logs(Some(2));
+    assert_eq!(caught_up(&f).await, Step::CaughtUp { watermark: 4 });
+    let events: Vec<_> = observations(&f)
+        .await
+        .into_iter()
+        .map(|r| r.1.unwrap())
+        .collect();
+    assert_eq!(events, ["Arrival"; 4]);
+    assert_eq!(
+        f.count("SELECT count(*) FROM observation_ranges WHERE outcome = 'gap'")
+            .await,
+        0,
+        "nothing was a gap: each half read"
+    );
+    // The fixture's 4-block range was split: blocks 1-2, then 3, then 4.
+    let ranges: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT first_block, last_block FROM observation_ranges \
+         WHERE outcome = 'read' ORDER BY first_block",
+    )
+    .fetch_all(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(ranges, [(1, 2), (3, 3), (4, 4)]);
+
+    // A block with three, one more than the cap: only it is a gap, after the blocks before it.
+    f.chain.mine();
+    let h = f.chain.mine();
+    for i in 0..3 {
+        transfer_log(
+            &f.chain,
+            h.number,
+            i,
+            tx(60 + i as u8),
+            usdc(),
+            depositor(),
+            vault(),
+            U256::from(7),
+        );
+    }
+    f.chain.finalize(h.number);
+    let Step::Gap { first, last, .. } = caught_up(&f).await else {
+        panic!("not a gap");
+    };
+    assert_eq!((first, last), (h.number, h.number));
+    assert_eq!(
+        f.count("SELECT coalesce(max(watermark), 0) FROM observation_watermarks")
+            .await,
+        i64::try_from(h.number - 1).unwrap()
+    );
+    // The provider lifts its cap: the gap is filled from history.
+    f.chain.max_logs(None);
+    assert_eq!(
+        caught_up(&f).await,
+        Step::CaughtUp {
+            watermark: h.number
+        }
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM observation_gaps WHERE NOT filled")
+            .await,
+        0
+    );
+    assert_eq!(observations(&f).await.len(), 7);
+}
+
+/// GHSA-36gm-47hq-pfx7: a contract nobody admitted floods the vault with `Transfer` logs, more in
+/// one block than a provider answers. The watermark's queries never ask for them: admitted
+/// arrivals before, beside and after them are recorded, and the watermark reaches the final point.
+/// The other tokens' stream cannot read that block, records it as a gap of its own, and moves on
+/// to record a real other-token arrival after it.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_req_in_6_a_junk_transfer_flood_never_reaches_admitted_observation(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let f = Fixture::new(pool, connect, 3).await;
+    let junk = Address::repeat_byte(0x5a);
+    let other = Address::repeat_byte(0x6b);
+    let flooded = f.chain.mine().number;
+    // An admitted arrival, then fifty junk transfers of one unit to the vault, in one block.
+    transfer_log(
+        &f.chain,
+        flooded,
+        0,
+        tx(1),
+        usdc(),
+        depositor(),
+        vault(),
+        U256::from(700),
+    );
+    for i in 0..50 {
+        transfer_log(
+            &f.chain,
+            flooded,
+            1 + i,
+            tx(2),
+            junk,
+            Address::repeat_byte(0x01),
+            vault(),
+            U256::from(1),
+        );
+    }
+    // Later: another admitted arrival, and a real arrival of a token nobody admitted.
+    let later = f.chain.mine().number;
+    transfer_log(
+        &f.chain,
+        later,
+        0,
+        tx(3),
+        usdc(),
+        depositor(),
+        vault(),
+        U256::from(800),
+    );
+    transfer_log(
+        &f.chain,
+        later,
+        1,
+        tx(4),
+        other,
+        depositor(),
+        vault(),
+        U256::from(5),
+    );
+    f.chain.finalize(later);
+    f.chain.max_logs(Some(10));
+    assert_eq!(caught_up(&f).await, Step::CaughtUp { watermark: later });
+    let rows = observations(&f).await;
+    let seen: Vec<_> = rows
+        .iter()
+        .map(|r| (r.0, r.1.clone().unwrap(), r.2.clone().unwrap()))
+        .collect();
+    let n = |b: u64| i64::try_from(b).unwrap();
+    assert_eq!(
+        seen,
+        [
+            (n(flooded), "Arrival".into(), usdc().to_string()),
+            (n(later), "Arrival".into(), usdc().to_string()),
+            (n(later), "OtherArrival".into(), other.to_string()),
+        ]
+    );
+    // The watermark's own record has no gap; the other tokens' stream has one, at that block.
+    assert_eq!(
+        f.count("SELECT count(*) FROM observation_ranges WHERE outcome = 'gap'")
+            .await,
+        0
+    );
+    assert_eq!(other_gaps(&f).await, [(n(flooded), n(flooded))]);
+    // A payout's proof waits only for the watermark, which is at the final point.
+    assert_eq!(
+        bezent_evm_endpoint::store::watermark(&f.endpoint, NETWORK)
+            .await
+            .unwrap(),
+        Some(later)
+    );
+    // Looking again changes nothing, and does not retry the gap within the hour.
+    assert_eq!(caught_up(&f).await, Step::CaughtUp { watermark: later });
+    assert_eq!(observations(&f).await.len(), 3);
+    assert_eq!(
+        f.count("SELECT count(*) FROM other_token_ranges WHERE outcome = 'gap'")
+            .await,
+        1
+    );
+}
+
+/// GHSA-36gm-47hq-pfx7 (`REQ-IN-6`): an open gap of the other tokens' stream whose last try is an
+/// hour old is read again, and what it holds is recorded then.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_req_in_6_an_other_tokens_gap_is_tried_again_and_filled(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let f = Fixture::new(pool, connect, 3).await;
+    let other = Address::repeat_byte(0x6b);
+    transfer_log(
+        &f.chain,
+        2,
+        0,
+        tx(1),
+        other,
+        depositor(),
+        vault(),
+        U256::from(9),
+    );
+    // Block 2 was a gap of the stream two hours ago (written by the migration owner here).
+    let head = f.chain.header_at(2);
+    sqlx::query(
+        "INSERT INTO other_token_ranges (network, first_block, last_block, outcome, \
+           final_block_number, final_block_hash, reason, recorded_at) \
+         VALUES ('polygon', 2, 2, 'gap', 2, $1, 'query returned more than 10000 results', \
+           now() - interval '2 hours')",
+    )
+    .bind(head.hash.as_slice())
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(caught_up(&f).await, Step::CaughtUp { watermark: 2 });
+    let rows = observations(&f).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1.as_deref(), Some("OtherArrival"));
+    assert!(other_gaps(&f).await.is_empty());
+}
+
+/// GHSA-36gm-47hq-pfx7, F-009 NOTES N4: a `Transfer` of nothing is never an arrival. An admitted
+/// token's zero transfer to the vault is a `ZeroTransfer` with no recipient (nothing can bind
+/// it); another token's is not recorded at all; and a zero payment from the vault to a declared
+/// pool does not make the pool's transfer to the vault a `Conversion`, which would skip a
+/// deposit's sender exclusions.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_n4_zero_value_transfers_are_not_arrivals_or_conversions(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let f = Fixture::new(pool, connect, 3).await;
+    let h = f.chain.mine();
+    let n = h.number;
+    transfer_log(
+        &f.chain,
+        n,
+        0,
+        tx(1),
+        usdc(),
+        depositor(),
+        vault(),
+        U256::ZERO,
+    );
+    transfer_log(
+        &f.chain,
+        n,
+        1,
+        tx(2),
+        Address::repeat_byte(0x5a),
+        depositor(),
+        vault(),
+        U256::ZERO,
+    );
+    // Anyone's `transferFrom(vault, pool, 0)`, beside the pool's payment to the vault.
+    transfer_log(
+        &f.chain,
+        n,
+        2,
+        tx(3),
+        usdt0(),
+        vault(),
+        pool_address(),
+        U256::ZERO,
+    );
+    transfer_log(
+        &f.chain,
+        n,
+        3,
+        tx(3),
+        usdc(),
+        pool_address(),
+        vault(),
+        U256::from(500),
+    );
+    f.chain.finalize(n);
+    caught_up(&f).await;
+    let rows = observations(&f).await;
+    let events: Vec<_> = rows.iter().map(|r| r.1.clone().unwrap()).collect();
+    assert_eq!(events, ["ZeroTransfer", "ZeroTransfer", "Arrival"]);
+    assert_eq!(rows[0].5, None, "a zero transfer has no recipient column");
+    assert_eq!(rows[0].7["to"], common::vault_text());
+    // The pool's payment is an arrival from the pool, so a deposit's exclusions see its sender.
+    assert_eq!(
+        rows[2].4.as_deref(),
+        Some(pool_address().to_string().as_str())
+    );
+    assert!(rows[2].7.get("conversion").is_none());
+    assert_eq!(
+        f.count(
+            "SELECT count(*) FROM observations \
+             WHERE kind IN ('arrival', 'conversion_output') AND amount = 0"
+        )
+        .await,
+        0
+    );
+}
+
+/// GHSA-36gm-47hq-pfx7: anyone can call the emitter, so a flood of bare `Reference`s never holds
+/// the watermark; a payout's reference is still paired, from its transaction's receipt, and a
+/// bare emit is still recorded, by the other tokens' stream, never as a payout.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_inv_14_a_reference_flood_never_holds_the_watermark_and_payouts_still_pair(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let f = Fixture::new(pool, connect, 3).await;
+    let emitter = contracts().emitter;
+    let h = f.chain.mine();
+    let d = delivery(B256::repeat_byte(0x77), 250);
+    payout_logs(&f.chain, h.number, tx(9), &d);
+    let flooded = f.chain.mine().number;
+    for i in 0..30 {
+        f.chain.log(
+            flooded,
+            i,
+            tx(3),
+            3,
+            emitter,
+            vec![evm::REFERENCE_TOPIC, B256::repeat_byte(0x77)],
+            vec![],
+        );
+    }
+    let bare = f.chain.mine().number;
+    f.chain.log(
+        bare,
+        0,
+        tx(4),
+        4,
+        emitter,
+        vec![evm::REFERENCE_TOPIC, B256::repeat_byte(0x44)],
+        vec![],
+    );
+    f.chain.finalize(bare);
+    f.chain.max_logs(Some(10));
+    assert_eq!(caught_up(&f).await, Step::CaughtUp { watermark: bare });
+    let rows = observations(&f).await;
+    let events: Vec<_> = rows.iter().map(|r| (r.0, r.1.clone().unwrap())).collect();
+    let n = |b: u64| i64::try_from(b).unwrap();
+    assert_eq!(
+        events,
+        [
+            (n(h.number), "Payout".into()),
+            (n(bare), "UnpairedReference".into())
+        ]
+    );
+    assert_eq!(rows[0].6.as_deref(), Some(d.reference.as_slice()));
+    assert_eq!(other_gaps(&f).await, [(n(flooded), n(flooded))]);
 }

@@ -36,7 +36,8 @@ are configuration plus their fork tests (`M-2`).
    final head with another hash at the same height stops everything. `AC-A2.1` and `AC-A2.3` hold because nothing
    pre-final is recorded; `REQ-OB-4`'s re-checks do not arise.
 3. **Gaps** (`REQ-OB-3`, `AC-D2.3`): a range that fails (a provider error, the providers disagreeing on its logs or
-   hashes, a removed log) is a gap in `observation_ranges`, recorded once, and read again next step.
+   hashes, a removed log) is read again in halves down to one block; a block that cannot be read alone is a gap in
+   `observation_ranges`, recorded once, and read again next step (N3, GHSA-36gm-47hq-pfx7).
 4. **What is an observation** (the table in `src/observe.rs`): `Arrival`, `Conversion`/`ConversionInput`,
    `ConvertibleArrival`, `OtherArrival`, `Payout`, `Outflow`, `ZeroTransfer`, `SelfTransfer`, `UnpairedReference`,
    `UndecodedTransfer`. A `Transfer` that does not decode as ERC-20, or an amount above `u128`, is **recorded, never a
@@ -54,7 +55,8 @@ are configuration plus their fork tests (`M-2`).
    `message = signing_payload = 0x02 ‖ rlp(fields)`; the signer signs its Keccak-256 (`secp256k1-evm`). There is never
    a `nonce-unconsumed` proof here.
 9. **Preparation**: gas is the higher of the two estimates times the margin, bounded by `max_gas`; fees are twice the
-   higher base fee plus the higher priority fee, capped by `max_fee_per_gas`; the lane must hold the fee. A failure is
+   higher base fee plus the **lower** priority fee (since GHSA-36gm-47hq-pfx7; two answers more than four times apart,
+   by more than the base fee, are unknown and prepare nothing), capped by `max_fee_per_gas`; the lane must hold the fee. A failure is
    a failed dry run with the network's words (`fee: …`, `InsufficientBalance … fee`, `Roles: ConditionViolation(…)`).
    One preparation per order; a retry is the core's (a new order).
 10. **Decode-and-compare** (`Submitter::check`): chain id, nonce, value, access list, target, calldata, gas limit and
@@ -166,6 +168,28 @@ Fixed in the PR: M1, S1, S2, S4, S5, S6 (each has a test named after its id). No
   the payload's chain id with its network's.
 - Not done here: the reviewer's suggested start-up login check for the core and both endpoints (no superuser, no
   table owner), and N4 and the zero-value `paid` note on observation kinds.
+
+## GHSA-36gm-47hq-pfx7: observation a stranger could stall (2026-12-04)
+
+The `Transfer` queries asked every contract for transfers to and from the vault, and a failed range was retried at the
+same size for good. One transaction of junk `Transfer(x, vault, 1)` logs past a provider's result cap stopped the
+watermark, every arrival and every payout proof. Fixed:
+
+- The watermark's queries name their contracts: the admitted origin tokens and convertibles (`Watch::watched_tokens`),
+  the directing contracts, the admitted tokens' `Upgraded`. The emitter is anyone's to call, so the watermark takes its
+  `Reference`s only from the receipts of transactions in which the vault sent a watched token (`Rpc::receipt_logs`).
+- **Other tokens** are still recorded (`OtherArrival`, which a refund may name, `REQ-IN-6`; `UndecodedTransfer`; bare
+  `UnpairedReference`s): by a stream of their own, up to the watermark, in `other_token_ranges` (migration 0151). A
+  block it cannot read alone is a gap there, passed, and retried hourly; it never holds the watermark or a proof. A
+  zero `Transfer` of an other token is not recorded; a `Transfer` from the vault of an other token is not read.
+- A failing range is halved down to one block before it is a gap (N3).
+- **N4**: a watched token's zero `Transfer` into the vault is a `ZeroTransfer`, no recipient, never an `Arrival`. A
+  zero payment to a pool no longer makes the pool's transfer to the vault a `Conversion`.
+- The priority fee is the lower of the two providers' (decision 9).
+
+Left: a watched token's own logs still have to fit a provider's cap one block at a time (gas bounds them to a few
+thousand per block on Polygon today); `ops_observables()` does not yet count the other tokens' open gaps (they are in
+the view `other_token_gaps`); a stream of junk an attacker pays for, if the providers answer it, is still recorded.
 
 ## M-2: Base and BNB Chain (implementer, 2026-11-03, issue #30)
 
