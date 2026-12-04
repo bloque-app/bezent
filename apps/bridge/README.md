@@ -34,7 +34,7 @@ the status page (T-018-17). Their test-bed runs with real wallets are still to d
 | `src/main.ts`, `index.html`, `src/ui/` | The page: the deposit (`main.ts`), the redeem (`ui/redeem.ts`), the status (`ui/status.ts`) |
 | `csp.ts` | The Content Security Policy and the `_headers` file |
 | `test/` | Unit tests; `test/vectors/` are generated from the Rust code |
-| `scripts/hash.mjs` | The build's hash |
+| `scripts/hash.mjs`, `scripts/verify-origin.mjs` | The build's hash; the post-deploy check that an origin serves exactly that build |
 | `notices/` | Third parties' notices for bundled packages that ship no licence file (smoldot, scale-ts), copied into `THIRD-PARTY-NOTICES.txt` |
 
 ## Commands
@@ -98,6 +98,32 @@ npm ci --ignore-scripts
 BRIDGE_DEPLOYMENT=production BRIDGE_REVISION=<full commit sha> npm run build
 node scripts/hash.mjs dist        # compare with the run's list, file by file; the last line is the bundle's
 ```
+
+## Releasing
+
+Deploying is not part of CI: whoever holds the Cloudflare account deploys the `dist/` whose hash CI published, from a
+checkout of the revision that run built. The deploy tool is a pinned devDependency (`wrangler`, an exact version in
+`package.json`, resolved by `package-lock.json`), installed without install scripts and run from `node_modules`; never
+through `npx wrangler` from the registry, which would fetch whatever is newest.
+
+```sh
+npm ci --ignore-scripts
+BRIDGE_DEPLOYMENT=production BRIDGE_REVISION=<full commit sha> npm run build
+node scripts/hash.mjs dist             # must equal the CI run's list, file by file
+npm run deploy                         # wrangler deploy, from the lock file
+```
+
+Then check what the origin serves. `verify-origin` fetches every file of the build from the origin, compares each
+SHA-256 with `dist.SHA256SUMS` (the CI run's artifact, or the list `node scripts/hash.mjs dist dist.SHA256SUMS` wrote),
+compares the response headers with `dist/_headers` (the CSP among them), refuses redirects, and wants a 404 for a path
+the build does not contain. It exits non-zero on any difference. It only reads.
+
+```sh
+npm run verify-origin -- https://<origin> dist.SHA256SUMS dist/_headers
+```
+
+Run it against the origin you just deployed to, and nowhere else. `test/verify-origin.test.ts` covers it against a
+model of the origin.
 
 ## The references never drift
 

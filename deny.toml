@@ -1,12 +1,37 @@
 # Copyright (c) 2026 Pagos Cube LLC
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 #
-# `cargo deny check licenses` (the `licensing` job of .github/workflows/ci.yml): every dependency's
-# licence is on this list, and every copyleft one is an exception named here, with the reason in
-# docs/oss/LICENSING.md §4. A new copyleft dependency fails the build until it is decided there.
+# `cargo deny check` (the `licensing` job of .github/workflows/ci.yml), all four checks:
+#   advisories  no dependency has a known vulnerability or a known unsound advisory; an unmaintained crate
+#               fails only when a workspace crate depends on it directly (cargo-deny has no "warn" level
+#               for it); yanked releases warn. Each ignore below names why it is safe and what ends it.
+#   bans        cargo-deny's defaults (multiple versions warn).
+#   licenses    every dependency's licence is on the list below, and every copyleft one is an exception
+#               named here, with the reason in docs/oss/LICENSING.md §4. A new copyleft dependency fails
+#               the build until it is decided there.
+#   sources     crates.io only, plus the git dependencies named below, each pinned to a revision.
 
 [graph]
 all-features = false
+
+[advisories]
+yanked = "warn"
+unmaintained = "workspace"
+unsound = "all"
+# Every ignore names why it is safe here and what ends it; revisit them when a dependency moves.
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; the services use it for timestamps only (no advisory about its behaviour). Moving to `time` or `jiff` is a code change of its own" },
+  { id = "RUSTSEC-2026-0344", reason = "ruzstd 0.8.3 comes in through smoldot (Bloque's fork, pinned by rev), which decodes zstd-compressed runtime code from chain state in the Kreivo endpoint's light client. The fix (ruzstd 0.9.1) needs a new smoldot fork revision" },
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is pinned by k256/elliptic-curve 0.13 (alloy's secp256k1 recovery). The fix (0.7.6) is a semver-major change those crates have not made; the signer's keys are not held in this process (REQ-KY-1)" },
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 comes in through ed25519-dalek 2. Only the AVX-512 backend is affected, and it is selected by a RUSTFLAGS cfg that no build here sets; the fix (5.1.0) is a semver-major change ed25519-dalek has not made" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Exactly the git dependencies in Cargo.toml, each by `rev`: Bloque's smoldot fork (the light client).
+allow-git = ["https://github.com/bloque-app/smoldot"]
 
 [licenses]
 # Our own crates are `publish = false`; their licences are checked by tools/oss/spdx.py.
