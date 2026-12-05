@@ -55,8 +55,11 @@ are configuration plus their fork tests (`M-2`).
    `message = signing_payload = 0x02 ‖ rlp(fields)`; the signer signs its Keccak-256 (`secp256k1-evm`). There is never
    a `nonce-unconsumed` proof here.
 9. **Preparation**: gas is the higher of the two estimates times the margin, bounded by `max_gas`; fees are twice the
-   higher base fee plus the **lower** priority fee (since GHSA-36gm-47hq-pfx7; two answers more than four times apart,
-   by more than the base fee, are unknown and prepare nothing), capped by `max_fee_per_gas`; the lane must hold the fee. A failure is
+   higher base fee plus the **lower** priority fee, clamped down to `priority_fee_base_multiple` times the base fee
+   and up to `min_priority_fee_per_gas` (since GHSA-36gm-47hq-pfx7; Polygon PoS declares 25 gwei, 4 and a tolerance
+   of 25 gwei; two answers further apart than `priority_fee_tolerance` once clamped are unknown, prepare nothing and
+   are recorded in `evm_read_anomalies`), capped by `max_fee_per_gas`; a cancel adds an eighth to the clamped tip. The
+   three keys are required on any chain id that is not a test network's. The lane must hold the fee. A failure is
    a failed dry run with the network's words (`fee: …`, `InsufficientBalance … fee`, `Roles: ConditionViolation(…)`).
    One preparation per order; a retry is the core's (a new order).
 10. **Decode-and-compare** (`Submitter::check`): chain id, nonce, value, access list, target, calldata, gas limit and
@@ -187,9 +190,34 @@ watermark, every arrival and every payout proof. Fixed:
   zero payment to a pool no longer makes the pool's transfer to the vault a `Conversion`.
 - The priority fee is the lower of the two providers' (decision 9).
 
+**Fix round** (review r2-evm-review of the private fix, 2026-12-04):
+
+- The migration is **0152** (bezent#162 holds 0151).
+- **Priority fee**: the lower of the two, clamped up to the network's declared floor and down to a declared multiple
+  of the base fee (decision 9). A provider answering 0 can no longer make payouts and their cancels pay a tip that
+  never lands; one answering a fortune cannot raise the fee past the multiple. Answers further apart than the
+  declared tolerance are unknown, and every such pass is a `priority-fee-disagreement` row in `evm_read_anomalies`,
+  counted by `ops_observables()` as `evm_read_anomalies_last_hour`, so a lane held by a provider is seen.
+- **The other tokens' stream runs last**: a pass follows, prepares, signs, resends and proves, then gives the stream
+  at most `other_budget_ms` (20 s). Nothing it reads can delay a payout or a proof.
+- **Gaps of the stream** are filled by a read of exactly their blocks (an equality on an index), carry their tries
+  (one `gap` row per try, `other_token_gaps.tries`), are retried at most one a pass, and are given up after
+  `other_gap_max_tries` (24, a day): an `abandoned` row and an `other-token-gap-abandoned` read anomaly. The
+  stream's open gaps are `other_token_open_gaps` in `ops_observables()`.
+- **Halving** is for a provider's size limit (`-32005`, "limit exceeded", "too many", a response too large, a block
+  range too wide) and for the two providers disagreeing; a timeout or a connection error is a gap of the whole range at
+  once, as before the advisory.
+- **Receipts** are compared on the logs read from them only (the emitter's references, the vault's transfers out).
+- **S1 for a removed token**: the vault's `Transfer`s out are read for every token ever admitted on the network
+  (`admitted_token_history`, kept by a trigger on `admitted_tokens`), so a payout's proof stays unknown when the
+  vault moved a token no longer admitted beside its reference.
+- **Catch-up**: 0152 seeds `other_token_ranges` with one read range per EVM origin network up to its watermark (the
+  endpoint before it read every token's transfers that far), and indexes `observations (network, block_number)`.
+
 Left: a watched token's own logs still have to fit a provider's cap one block at a time (gas bounds them to a few
-thousand per block on Polygon today); `ops_observables()` does not yet count the other tokens' open gaps (they are in
-the view `other_token_gaps`); a stream of junk an attacker pays for, if the providers answer it, is still recorded.
+thousand per block on Polygon today); a stream of junk an attacker pays for, if the providers answer it, is still
+recorded; the deployment's configuration must declare the three priority fee keys before this build starts on a
+production network.
 
 ## M-2: Base and BNB Chain (implementer, 2026-11-03, issue #30)
 
