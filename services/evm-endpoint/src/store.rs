@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the endpoint reads from and writes to the store besides observations: the network's
 //! watermark and gaps (`REQ-OB-3`, `AC-D2.3`), the other tokens' ranges and gaps, apart from the
-//! watermark (migration 0152), and the final heads it reads under (`REQ-OB-2`, `INV-16`). Every write is append-only (`F-007`'s tables, migration 0018; `final_heads`, 0014).
+//! watermark, with each gap's tries, the tokens ever admitted and its read anomalies (migration 0152),
+//! and the final heads it reads under (`REQ-OB-2`, `INV-16`). Every write is append-only (`F-007`'s
+//! tables, migration 0018; `final_heads`, 0014).
 
 use std::collections::HashSet;
 
@@ -170,7 +172,8 @@ pub async fn record_gap(
 }
 
 /// How far the other tokens' stream has gone (migration 0152): the last block of its last range,
-/// read or a gap. It moves past a gap, which stays open until a read covers it.
+/// read, a gap or given up. It moves past a gap, which stays open until a read of exactly its
+/// blocks fills it or its tries are spent.
 pub async fn other_frontier(pool: &PgPool, network: &str) -> Result<Option<u64>, sqlx::Error> {
     let w: Option<i64> =
         sqlx::query_scalar("SELECT max(last_block) FROM other_token_ranges WHERE network = $1")
@@ -180,26 +183,143 @@ pub async fn other_frontier(pool: &PgPool, network: &str) -> Result<Option<u64>,
     Ok(w.and_then(|w| u64::try_from(w).ok()))
 }
 
-/// The lowest open gap of the other tokens' stream whose last try is an hour old or more.
+/// An open gap of the other tokens' stream: its blocks and how often it was tried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OtherGap {
+    /// Its first block.
+    pub first: u64,
+    /// Its last block.
+    pub last: u64,
+    /// How many tries failed so far (its `gap` rows).
+    pub tries: u64,
+}
+
+/// The lowest open gap of the other tokens' stream (neither filled by a read of exactly its blocks
+/// nor given up) whose last try is an hour old or more. One per call: a pass retries one gap at
+/// most. Filled and given up are looked up by equality on the gap's blocks (migration 0152), so
+/// the cost grows with the gaps' tries, not with the ranges read.
 pub async fn other_gap_to_retry(
     pool: &PgPool,
     network: &str,
-) -> Result<Option<(u64, u64)>, sqlx::Error> {
-    let gap: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT first_block, last_block FROM other_token_gaps \
-         WHERE network = $1 AND NOT filled \
-         GROUP BY first_block, last_block \
-         HAVING max(recorded_at) <= now() - interval '1 hour' \
-         ORDER BY first_block LIMIT 1",
+) -> Result<Option<OtherGap>, sqlx::Error> {
+    let gap: Option<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT g.first_block, g.last_block, count(*) FROM other_token_ranges g \
+         WHERE g.network = $1 AND g.outcome = 'gap' \
+           AND NOT EXISTS (SELECT 1 FROM other_token_ranges r \
+                           WHERE r.network = g.network AND r.outcome IN ('read', 'abandoned') \
+                             AND r.first_block = g.first_block AND r.last_block = g.last_block) \
+         GROUP BY g.first_block, g.last_block \
+         HAVING max(g.recorded_at) <= now() - interval '1 hour' \
+         ORDER BY g.first_block LIMIT 1",
     )
     .bind(network)
     .fetch_optional(pool)
     .await?;
-    Ok(gap.and_then(|(f, l)| Some((u64::try_from(f).ok()?, u64::try_from(l).ok()?))))
+    Ok(gap.and_then(|(f, l, n)| {
+        Some(OtherGap {
+            first: u64::try_from(f).ok()?,
+            last: u64::try_from(l).ok()?,
+            tries: u64::try_from(n).ok()?,
+        })
+    }))
 }
 
-/// Records blocks `first` to `last` as a gap of the other tokens' stream under `head`. Each try
-/// that fails is a row, so the last try's time is known.
+/// Gives up a gap of the other tokens' stream after its tries (migration 0152): one `abandoned`
+/// row, never tried again, and one `other-token-gap-abandoned` read anomaly, which
+/// `ops_observables()` counts (`evm_read_anomalies_last_hour`), in one transaction.
+pub async fn abandon_other_gap(
+    pool: &PgPool,
+    network: &str,
+    gap: OtherGap,
+    head: &Header,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO other_token_ranges (network, first_block, last_block, outcome, \
+           final_block_number, final_block_hash, reason) \
+         VALUES ($1, $2, $3, 'abandoned', $4, $5, $6)",
+    )
+    .bind(network)
+    .bind(i64_of(gap.first)?)
+    .bind(i64_of(gap.last)?)
+    .bind(i64_of(head.number)?)
+    .bind(head.hash.as_slice())
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?;
+    record_read_anomaly(
+        &mut tx,
+        network,
+        "other-token-gap-abandoned",
+        &serde_json::json!({
+            "first_block": gap.first,
+            "last_block": gap.last,
+            "tries": gap.tries,
+            "reason": reason,
+        }),
+    )
+    .await?;
+    tx.commit().await
+}
+
+/// Records a read anomaly of `network` (migration 0152, `evm_read_anomalies`): `kind` is
+/// `priority-fee-disagreement` or `other-token-gap-abandoned`.
+pub async fn record_read_anomaly(
+    conn: &mut PgConnection,
+    network: &str,
+    kind: &str,
+    detail: &serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO evm_read_anomalies (network, kind, detail) VALUES ($1, $2, $3::text::jsonb)",
+    )
+    .bind(network)
+    .bind(kind)
+    .bind(detail.to_string())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Every token ever admitted on `network` (migration 0152, `admitted_token_history`), as the store
+/// spells them. A token no longer admitted is in it.
+pub async fn tokens_ever_admitted(
+    pool: &PgPool,
+    network: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT token FROM admitted_token_history WHERE network = $1 ORDER BY token")
+        .bind(network)
+        .fetch_all(pool)
+        .await
+}
+
+/// The latest final head recorded for `network`, the point the other tokens' stream records its
+/// ranges under. Only its number, hash and time are the store's; the rest is empty.
+pub async fn latest_final_head(
+    pool: &PgPool,
+    network: &str,
+) -> Result<Option<Header>, sqlx::Error> {
+    let row: Option<(i64, Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT block_number, block_hash, extract(epoch FROM block_time)::bigint FROM final_heads \
+         WHERE network = $1 ORDER BY block_number DESC LIMIT 1",
+    )
+    .bind(network)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(n, h, t)| {
+        Some(Header {
+            number: u64::try_from(n).ok()?,
+            hash: alloy::primitives::B256::try_from(h.as_slice()).ok()?,
+            parent_hash: alloy::primitives::B256::ZERO,
+            timestamp: u64::try_from(t).ok()?,
+            base_fee: None,
+        })
+    }))
+}
+
+/// Records one failed try at blocks `first` to `last` of the other tokens' stream under `head`.
+/// Each try is a row, so a gap's tries and its last try are counted (migration 0152).
 pub async fn record_other_gap(
     pool: &PgPool,
     network: &str,

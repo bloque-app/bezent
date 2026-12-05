@@ -30,6 +30,8 @@ struct State {
     priority_fee: u128,
     sent: Vec<Vec<u8>>,
     fail_logs: Option<String>,
+    /// Whether an `eth_getLogs` that names no contract never answers.
+    hang_unaddressed_logs: bool,
     /// The most logs one `eth_getLogs` answers; more fail the query, as a provider's cap does.
     max_logs: Option<usize>,
     fail_all: Option<String>,
@@ -189,6 +191,12 @@ impl MockChain {
     /// Every `eth_getLogs` fails with `reason` until cleared.
     pub fn fail_logs(&self, reason: Option<&str>) {
         self.state().fail_logs = reason.map(str::to_owned);
+    }
+
+    /// Every `eth_getLogs` that names no contract never answers while `hang` is set (a provider
+    /// that hangs on the broad query an attacker's logs make slow); the others answer.
+    pub fn hang_unaddressed_logs(&self, hang: bool) {
+        self.state().hang_unaddressed_logs = hang;
     }
 
     /// Every `eth_getLogs` answering more than `cap` logs fails, as a provider's result cap does;
@@ -363,6 +371,10 @@ impl Rpc for MockRpc {
 
     async fn logs(&self, q: &LogQuery) -> Result<Vec<Log>, RpcError> {
         self.chain.check()?;
+        let hang = self.chain.state().hang_unaddressed_logs;
+        if hang && q.address.is_empty() {
+            std::future::pending::<()>().await;
+        }
         let mut s = self.chain.state();
         if let Some(r) = &s.fail_logs {
             return Err(RpcError(r.clone()));

@@ -10,7 +10,8 @@
 //!
 //! Only reads that prepare a transaction (fees, the latest nonce, the dry run) are not decisions;
 //! those use both providers where both answer, as each method says. The priority fee is the lower
-//! of the two, and unknown when they are far apart ([`Pair::priority_fee`]). The pair never sends: signed
+//! of the two, clamped to the network's declared bounds, and unknown when the two differ beyond the
+//! declared tolerance ([`Pair::priority_fee`], [`FeePolicy`]). The pair never sends: signed
 //! transactions go to public nodes only ([`crate::broadcast`], amendment 0023).
 //!
 //! The endpoint holds a [`Pool`] of at least two providers from at least two operators. A pass of
@@ -25,9 +26,38 @@ use alloy::primitives::{Address, B256, Bytes, U256};
 
 use crate::rpc::{At, Call, CallError, Header, Log, LogQuery, Receipt, Rpc, RpcError, Tx};
 
-/// How many times apart the two providers' priority fees may be before the fee is unknown
-/// ([`Pair::priority_fee`]).
-pub const FEE_DISAGREEMENT: u128 = 4;
+/// The multiple of the base fee a priority fee is clamped down to when a network declares none
+/// (only a test network may leave it out; `GHSA-36gm-47hq-pfx7`).
+pub const DEFAULT_PRIORITY_FEE_BASE_MULTIPLE: u128 = 4;
+
+/// What a network declares about priority fees (GHSA-36gm-47hq-pfx7, review finding 2). The chosen
+/// tip is the lower of the two providers' answers, clamped **down** to `base_multiple` times the
+/// base fee and then **up** to `min_priority_fee` (a tip below the network's floor never lands:
+/// 25 gwei on Polygon PoS). Answers that differ, once clamped, by more than `tolerance` wei are
+/// unknown ([`Read::Disagree`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeePolicy {
+    /// The least tip, in wei per gas, a transaction of this network carries.
+    pub min_priority_fee: u128,
+    /// The most tip, as a multiple of the base fee (when that is above `min_priority_fee`).
+    pub base_multiple: u128,
+    /// How far apart, in wei per gas, the two clamped answers may be.
+    pub tolerance: u128,
+}
+
+impl FeePolicy {
+    /// `tip` clamped down to `base_multiple × base`, then up to `min_priority_fee`: the floor
+    /// wins when the two cross. A base fee of zero (a network that burns none) bounds nothing: the
+    /// floor, the lower of the two answers and the declared cap on `maxFeePerGas` still do.
+    pub fn clamp(&self, tip: u128, base: u128) -> u128 {
+        let ceiling = if base == 0 {
+            u128::MAX
+        } else {
+            base.saturating_mul(self.base_multiple)
+        };
+        tip.min(ceiling).max(self.min_priority_fee)
+    }
+}
 
 /// Why a cross-checked read has no answer. Either way it is unknown.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,10 +357,24 @@ impl<R: Rpc> Pair<R> {
         self.same(&format!("the receipt of {hash}"), a, b)
     }
 
-    /// One transaction's logs, from its receipt, the same from both.
-    pub async fn receipt_logs(&self, hash: B256) -> Result<Option<Vec<Log>>, Read> {
-        let a = self.a.receipt_logs(hash).await?;
-        let b = self.b.receipt_logs(hash).await?;
+    /// One transaction's logs that `keep` keeps, from its receipt, the same from both. Only the
+    /// kept logs are compared (review finding 6): a provider that differs on a log the caller does
+    /// not read (a network's own fee log, another indexer's view of it) does not make the read
+    /// unknown. `None` when either has no receipt.
+    pub async fn receipt_logs_where(
+        &self,
+        hash: B256,
+        keep: impl Fn(&Log) -> bool,
+    ) -> Result<Option<Vec<Log>>, Read> {
+        let filter = |logs: Option<Vec<Log>>| {
+            logs.map(|mut l| {
+                l.retain(&keep);
+                l.sort();
+                l
+            })
+        };
+        let a = filter(self.a.receipt_logs(hash).await?);
+        let b = filter(self.b.receipt_logs(hash).await?);
         self.same(&format!("the logs of {hash}"), a, b)
     }
 
@@ -375,23 +419,28 @@ impl<R: Rpc> Pair<R> {
     }
 
     /// The priority fee: the **lower** of the two answers, so one provider cannot raise what every
-    /// payout pays up to the declared cap (GHSA-36gm-47hq-pfx7). Answers more than
-    /// [`FEE_DISAGREEMENT`] times apart, by more than `base` (the base fee the fees are built on),
-    /// are unknown ([`Read::Disagree`]), so one provider cannot lower it to a fee that never lands
-    /// either: nothing is prepared on them, and a later pass reads again.
-    pub async fn priority_fee(&self, base: u128) -> Result<u128, Read> {
+    /// payout pays up to the declared cap, clamped by the network's [`FeePolicy`], so one provider
+    /// cannot lower it to a tip that never lands either (GHSA-36gm-47hq-pfx7). Answers that differ,
+    /// once clamped, by more than the declared tolerance are unknown ([`Read::Disagree`]): nothing
+    /// is prepared on them, the caller records the disagreement, and a later pass reads again
+    /// (usually through another pair).
+    pub async fn priority_fee(&self, base: u128, policy: &FeePolicy) -> Result<u128, Read> {
         let a = self.a.priority_fee().await?;
         let b = self.b.priority_fee().await?;
-        let (low, high) = (a.min(b), a.max(b));
-        if high > low.saturating_mul(FEE_DISAGREEMENT) && high - low > base {
+        let (ca, cb) = (policy.clamp(a, base), policy.clamp(b, base));
+        if ca.abs_diff(cb) > policy.tolerance {
             return Err(Read::Disagree(format!(
-                "the priority fee: {} answers {a}, {} answers {b} wei per gas, more than \
-                 {FEE_DISAGREEMENT} times apart over a base fee of {base}",
+                "the priority fee: {} answers {a}, {} answers {b} wei per gas ({ca} and {cb} \
+                 clamped to {} and {} times the base fee of {base}), more than the tolerance of \
+                 {} apart",
                 self.a.name(),
-                self.b.name()
+                self.b.name(),
+                policy.min_priority_fee,
+                policy.base_multiple,
+                policy.tolerance,
             )));
         }
-        Ok(low)
+        Ok(ca.min(cb))
     }
 }
 

@@ -18,7 +18,7 @@ use bezent_evm_endpoint::broadcast::Broadcast;
 use bezent_evm_endpoint::evm::{self, Contracts, Delivery, Gas};
 use bezent_evm_endpoint::network::{Declarations, Token};
 use bezent_evm_endpoint::observe::{Follower, Watch};
-use bezent_evm_endpoint::pair::Pair;
+use bezent_evm_endpoint::pair::{FeePolicy, Pair};
 use bezent_evm_endpoint::proof::Prover;
 use bezent_evm_endpoint::rpc::mock::{MockChain, MockRpc};
 use bezent_evm_endpoint::rpc::{Receipt, Tx};
@@ -335,6 +335,16 @@ pub async fn start_signer_on(
     )
 }
 
+/// The priority fee's bounds the fixture declares: Polygon's floor of 25 gwei, four times the base
+/// fee, and a tolerance of 25 gwei (GHSA-36gm-47hq-pfx7).
+pub fn fee_policy() -> FeePolicy {
+    FeePolicy {
+        min_priority_fee: 25_000_000_000,
+        base_multiple: 4,
+        tolerance: 25_000_000_000,
+    }
+}
+
 /// The endpoint over a test database, two providers and an in-process signer.
 pub struct Fixture {
     /// The migration owner's pool, for reading anything.
@@ -455,6 +465,7 @@ impl Fixture {
                 max_gas: 500_000,
                 max_fee: MAX_FEE,
                 margin_percent: 130,
+                fees: fee_policy(),
             },
         }
     }

@@ -872,6 +872,11 @@ impl World {
                 max_gas: 500_000,
                 max_fee: 3_000_000_000_000,
                 margin_percent: 130,
+                fees: bezent_evm_endpoint::pair::FeePolicy {
+                    min_priority_fee: 25_000_000_000,
+                    base_multiple: 4,
+                    tolerance: 25_000_000_000,
+                },
             },
         }
     }

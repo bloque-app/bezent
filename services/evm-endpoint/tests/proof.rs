@@ -20,8 +20,14 @@ fn reference(n: u8) -> B256 {
     B256::repeat_byte(n)
 }
 
+/// The follower to the final point, then the other tokens' stream (which the loop runs after the
+/// proofs; GHSA-36gm-47hq-pfx7).
 async fn follow(f: &Fixture) {
     while let Step::Read { .. } = f.follower().step().await.unwrap() {}
+    f.follower()
+        .step_other(std::time::Duration::from_secs(30), 24)
+        .await
+        .unwrap();
 }
 
 async fn outcome(f: &Fixture, signed: i64) -> Outcome {
@@ -505,6 +511,57 @@ async fn inv_8_a_reference_already_on_chain_blocks_the_proof(
     };
     assert!(why.contains("on chain"), "{why}");
     assert_eq!(proofs(&f).await, 0);
+}
+
+/// GHSA-36gm-47hq-pfx7 (review finding 7): a token no longer admitted (only in the store's
+/// history) that the vault moved beside the payout's reference still keeps the proof unknown (S1):
+/// the vault's outflows of every token ever admitted are read, and the reference with them.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn s1_ghsa_36gm_an_outflow_of_a_token_no_longer_admitted_still_blocks_the_proof(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let f = Fixture::new(pool, connect, 5).await;
+    let removed = Address::repeat_byte(0x7e);
+    // Admitted once, removed since: in the history, not in the declarations.
+    sqlx::query("INSERT INTO admitted_token_history (network, token) VALUES ('polygon', $1)")
+        .bind(removed.to_checksum(None))
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert!(!f.declarations.tokens.contains_key(&removed));
+    let (signed, _) = f.signed_payout(reference(1), 700).await;
+    // The vault pays the removed token out, with the payout's reference right after it.
+    let h = f.chain.mine();
+    common::payout_logs(
+        &f.chain,
+        h.number,
+        B256::repeat_byte(0x51),
+        &evm::Delivery {
+            token: removed,
+            to: common::beneficiary(),
+            amount: U256::from(700),
+            reference: reference(1),
+        },
+    );
+    let cancel_bytes = cancel(&f, signed).await;
+    f.mine(&cancel_bytes, true);
+    f.advance(1);
+    let Outcome::Unknown(why) = outcome(&f, signed).await else {
+        panic!("proven though the vault moved a token beside the reference");
+    };
+    assert!(why.contains("on chain"), "{why}");
+    assert_eq!(proofs(&f).await, 0);
+    assert_eq!(
+        f.count(
+            "SELECT count(*) FROM observations WHERE detail ->> 'event' = 'Outflow' \
+             AND block_number = $1"
+                .replace("$1", &h.number.to_string())
+                .as_str()
+        )
+        .await,
+        1
+    );
 }
 
 #[sqlx::test(migrator = "bezent_store::MIGRATOR")]

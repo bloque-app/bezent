@@ -58,6 +58,11 @@
 //! [gas]
 //! max_gas = 400000
 //! max_fee_per_gas = "2000000000000"
+//! # GHSA-36gm-47hq-pfx7: required on a production network (any chain id not in
+//! # `TEST_CHAIN_IDS`); the endpoint refuses to start without them.
+//! min_priority_fee_per_gas = "25000000000"   # the network's tip floor (Polygon PoS: 25 gwei)
+//! priority_fee_base_multiple = 4             # the tip is at most this many times the base fee
+//! priority_fee_tolerance = "25000000000"     # two providers' tips further apart are unknown
 //!
 //! [signer]
 //! socket = "/run/bezent-signer/signer.sock"
@@ -93,6 +98,7 @@ use bezent_vault::{Resolver, SecretRef, StoreSource, VaultConfig, Zeroizing};
 use serde::Deserialize;
 
 use crate::evm::{self, Contracts};
+use crate::pair::{DEFAULT_PRIORITY_FEE_BASE_MULTIPLE, FeePolicy};
 
 /// One provider.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -157,7 +163,31 @@ pub struct GasConfig {
     /// The margin over the estimate, in percent.
     #[serde(default = "default_margin")]
     pub margin_percent: u64,
+    /// The least priority fee a transaction carries, in wei per gas, a decimal string: the
+    /// network's floor, below which a tip never lands (Polygon PoS: 25 gwei). Required on a
+    /// production network (GHSA-36gm-47hq-pfx7, [`crate::pair::FeePolicy`]); 0 on a test network
+    /// that leaves it out.
+    #[serde(default)]
+    pub min_priority_fee_per_gas: Option<String>,
+    /// The most priority fee, as a multiple of the base fee (at least 1). Required on a production
+    /// network; 4 on a test network that leaves it out. A network whose base fee is zero has no
+    /// such bound: the floor and the lower of the two answers apply.
+    #[serde(default)]
+    pub priority_fee_base_multiple: Option<u64>,
+    /// How far apart, in wei per gas, the two providers' priority fees may be once clamped before
+    /// the fee is unknown and nothing is prepared (a decimal string). Required on a production
+    /// network; no bound on a test network that leaves it out.
+    #[serde(default)]
+    pub priority_fee_tolerance: Option<String>,
 }
+
+/// The chain ids of test networks (GHSA-36gm-47hq-pfx7): only these may leave the priority fee
+/// bounds of `[gas]` out. Any other chain id is a production network, and the endpoint refuses to
+/// start without them. Polygon Amoy, Base Sepolia, BNB Smart Chain testnet, Sepolia, Holesky,
+/// Hoodi, and the local development chains (anvil, 1337).
+pub const TEST_CHAIN_IDS: &[u64] = &[
+    80_002, 84_532, 97, 11_155_111, 17_000, 560_048, 31_337, 1_337,
+];
 
 fn default_margin() -> u64 {
     130
@@ -226,6 +256,16 @@ pub struct Config {
     /// walked in as many steps as it takes.
     #[serde(default = "default_ranges_per_step")]
     pub max_ranges_per_step: u64,
+    /// The most wall-clock time, in milliseconds, one pass gives the other tokens' stream, which
+    /// runs after the payouts and the proofs (GHSA-36gm-47hq-pfx7, review finding 3). Default
+    /// 20 000, at least 1.
+    #[serde(default = "default_other_budget_ms")]
+    pub other_budget_ms: u64,
+    /// How many failed tries a gap of the other tokens' stream gets, an hour apart, before it is
+    /// given up and recorded as a read anomaly for a person (review finding 4). Default 24 (a day),
+    /// at least 1.
+    #[serde(default = "default_other_gap_max_tries")]
+    pub other_gap_max_tries: u64,
     /// How often the endpoint looks, in milliseconds.
     #[serde(default = "default_poll")]
     pub poll_ms: u64,
@@ -284,6 +324,12 @@ fn default_range() -> u64 {
 fn default_ranges_per_step() -> u64 {
     20
 }
+fn default_other_budget_ms() -> u64 {
+    20_000
+}
+fn default_other_gap_max_tries() -> u64 {
+    24
+}
 fn default_poll() -> u64 {
     2_000
 }
@@ -313,6 +359,8 @@ pub struct Checked {
     pub directing: Vec<(Address, u64)>,
     /// The highest `maxFeePerGas`.
     pub max_fee_per_gas: u128,
+    /// The priority fee's bounds (GHSA-36gm-47hq-pfx7).
+    pub fee_policy: FeePolicy,
 }
 
 fn address(field: &str, s: &str) -> Result<Address, String> {
@@ -437,6 +485,12 @@ impl Config {
         if self.max_ranges_per_step == 0 {
             return Err("max_ranges_per_step: at least 1".into());
         }
+        if self.other_budget_ms == 0 {
+            return Err("other_budget_ms: at least 1".into());
+        }
+        if self.other_gap_max_tries == 0 {
+            return Err("other_gap_max_tries: at least 1".into());
+        }
         if self.start_block < self.pinned_block {
             return Err("start_block: at or after the pinned block".into());
         }
@@ -507,6 +561,7 @@ impl Config {
         if self.gas.max_gas == 0 || self.gas.margin_percent < 100 {
             return Err("gas: max_gas above 0 and margin_percent at least 100".into());
         }
+        let fee_policy = self.fee_policy()?;
         Ok(Checked {
             contracts,
             vault,
@@ -516,7 +571,64 @@ impl Config {
             convertibles,
             directing,
             max_fee_per_gas,
+            fee_policy,
         })
+    }
+
+    /// The priority fee's bounds (GHSA-36gm-47hq-pfx7): declared in `[gas]`, all three required
+    /// unless the chain id is a test network's ([`TEST_CHAIN_IDS`]), which fails closed: an
+    /// unknown network is a production one.
+    pub fn fee_policy(&self) -> Result<FeePolicy, String> {
+        let production = !TEST_CHAIN_IDS.contains(&self.chain_id);
+        let wei = |field: &str, v: &Option<String>| -> Result<Option<u128>, String> {
+            v.as_deref()
+                .map(|t| {
+                    t.parse::<u128>()
+                        .map_err(|_| format!("gas.{field}: a decimal number of wei"))
+                })
+                .transpose()
+        };
+        let min = wei(
+            "min_priority_fee_per_gas",
+            &self.gas.min_priority_fee_per_gas,
+        )?;
+        let tolerance = wei("priority_fee_tolerance", &self.gas.priority_fee_tolerance)?;
+        let multiple = self.gas.priority_fee_base_multiple;
+        if production {
+            let missing: Vec<&str> = [
+                ("min_priority_fee_per_gas", min.is_none()),
+                ("priority_fee_base_multiple", multiple.is_none()),
+                ("priority_fee_tolerance", tolerance.is_none()),
+            ]
+            .into_iter()
+            .filter_map(|(f, m)| m.then_some(f))
+            .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "GHSA-36gm-47hq-pfx7: chain {} is a production network; [gas] must declare {}",
+                    self.chain_id,
+                    missing.join(", ")
+                ));
+            }
+        }
+        let base_multiple = match multiple {
+            Some(0) => return Err("gas.priority_fee_base_multiple: at least 1".into()),
+            Some(k) => u128::from(k),
+            None => DEFAULT_PRIORITY_FEE_BASE_MULTIPLE,
+        };
+        let policy = FeePolicy {
+            min_priority_fee: min.unwrap_or(0),
+            base_multiple,
+            tolerance: tolerance.unwrap_or(u128::MAX),
+        };
+        let max_fee: u128 = self.gas.max_fee_per_gas.parse().unwrap_or(u128::MAX);
+        if policy.min_priority_fee > max_fee {
+            return Err(
+                "gas.min_priority_fee_per_gas: above max_fee_per_gas, so nothing could be paid"
+                    .into(),
+            );
+        }
+        Ok(policy)
     }
 
     /// The broadcast nodes, checked: each with a name for logs (its position and host) and its
@@ -692,6 +804,69 @@ mod tests {
             checked.contracts.delivery_role,
             evm::role_key("bezent.delivery").unwrap()
         );
+    }
+
+    /// GHSA-36gm-47hq-pfx7 (review finding 2): Polygon declares its tip floor, its multiple of the
+    /// base fee and its tolerance; a production network that leaves any out does not start, a test
+    /// network takes the defaults, and a multiple of zero or a floor above the cap is refused.
+    #[test]
+    fn ghsa_36gm_a_production_network_declares_its_priority_fee_bounds() {
+        let checked = Config::parse(FIXTURE).unwrap().check().unwrap();
+        assert_eq!(
+            checked.fee_policy,
+            FeePolicy {
+                min_priority_fee: 25_000_000_000,
+                base_multiple: 4,
+                tolerance: 25_000_000_000,
+            }
+        );
+        for key in [
+            "min_priority_fee_per_gas",
+            "priority_fee_base_multiple",
+            "priority_fee_tolerance",
+        ] {
+            let without: String = FIXTURE
+                .lines()
+                .filter(|l| !l.starts_with(key))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            let e = Config::parse(&without).unwrap_err();
+            assert!(e.contains("production network") && e.contains(key), "{e}");
+            // The same file on a test network's chain id starts, with the defaults.
+            let test = without.replace("chain_id = 137", "chain_id = 80002");
+            let policy = Config::parse(&test).unwrap().check().unwrap().fee_policy;
+            match key {
+                "min_priority_fee_per_gas" => assert_eq!(policy.min_priority_fee, 0),
+                "priority_fee_base_multiple" => assert_eq!(policy.base_multiple, 4),
+                _ => assert_eq!(policy.tolerance, u128::MAX),
+            }
+        }
+        let zero = FIXTURE.replace(
+            "priority_fee_base_multiple = 4",
+            "priority_fee_base_multiple = 0",
+        );
+        assert!(Config::parse(&zero).unwrap_err().contains("at least 1"));
+        let above = FIXTURE.replace(
+            "min_priority_fee_per_gas = \"25000000000\"",
+            "min_priority_fee_per_gas = \"4000000000000\"",
+        );
+        assert!(
+            Config::parse(&above)
+                .unwrap_err()
+                .contains("above max_fee_per_gas")
+        );
+    }
+
+    /// GHSA-36gm-47hq-pfx7 (review findings 3 and 4): the other tokens' stream gets 20 s a pass and
+    /// a gap 24 tries by default; zero is refused.
+    #[test]
+    fn ghsa_36gm_the_other_streams_budget_and_tries_default_and_refuse_zero() {
+        let c = Config::parse(FIXTURE).unwrap();
+        assert_eq!((c.other_budget_ms, c.other_gap_max_tries), (20_000, 24));
+        for key in ["other_budget_ms", "other_gap_max_tries"] {
+            let zero = format!("{key} = 0\n{FIXTURE}");
+            assert!(Config::parse(&zero).unwrap_err().contains(key));
+        }
     }
 
     #[test]

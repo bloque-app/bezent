@@ -33,6 +33,9 @@ public_key = "0x03bf6ee64a8d2fdc551ec8bb9ef862ef6b4bcb1805cdc520c3aa5866c0575fd3
 [gas]
 max_gas = 500000
 max_fee_per_gas = "3000000000000"
+min_priority_fee_per_gas = "25000000000"
+priority_fee_base_multiple = 4
+priority_fee_tolerance = "25000000000"
 
 [signer]
 socket = "/run/bezent-signer/signer.sock"

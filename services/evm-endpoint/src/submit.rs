@@ -61,7 +61,7 @@ use crate::network::Declarations;
 use crate::pair::{Pair, Read};
 use crate::rpc::{At, Call, Rpc};
 use crate::signal;
-use crate::store::{hex0x, i64_of};
+use crate::store::{self, hex0x, i64_of};
 
 /// The purposes the endpoint prepares.
 pub const PURPOSES: &[&str] = &["payout", "cancel"];
@@ -121,6 +121,8 @@ pub struct GasBounds {
     pub max_fee: u128,
     /// The margin over the estimate, in percent (at least 100).
     pub margin_percent: u64,
+    /// The priority fee's declared bounds (GHSA-36gm-47hq-pfx7).
+    pub fees: crate::pair::FeePolicy,
 }
 
 /// What an order asks for.
@@ -517,7 +519,26 @@ impl<R: Rpc> Submitter<'_, R> {
         }
         let fees = match self.fees(floor).await {
             Ok(f) => f,
-            Err(e) => return Ok(Prepared::Unavailable(e)),
+            Err(e) => {
+                if let Read::Disagree(why) = &e {
+                    // GHSA-36gm-47hq-pfx7 (review finding 2): the pair's tips differ beyond the
+                    // declared tolerance. Nothing is prepared, as for any disagreement (DEC-12),
+                    // and the pass is counted, so a lane held by a provider's answers is seen
+                    // (`ops_observables()`, `evm_read_anomalies_last_hour`).
+                    let mut conn = self.pool.acquire().await?;
+                    store::record_read_anomaly(
+                        &mut conn,
+                        self.network,
+                        "priority-fee-disagreement",
+                        &json!({"a": self.pair.a.name(), "b": self.pair.b.name(),
+                                "order_intent": order_intent_id, "reason": why}),
+                    )
+                    .await?;
+                    tracing::warn!(network = self.network, order = order_intent_id, reason = %why,
+                        "GHSA-36gm-47hq-pfx7: the providers' priority fees differ beyond the declared tolerance; nothing is prepared, a read anomaly is recorded");
+                }
+                return Ok(Prepared::Unavailable(read_err(e)));
+            }
         };
         let (max_fee, priority) = match fees {
             Ok(f) => f,
@@ -610,25 +631,26 @@ impl<R: Rpc> Submitter<'_, R> {
         })
     }
 
-    /// `maxFeePerGas` and `maxPriorityFeePerGas`: twice the higher base fee plus the lower
-    /// priority fee ([`crate::pair::Pair::priority_fee`]), capped by the declared bound; above a
-    /// cancel's `floor` by an eighth (a replacement must pay more). `Ok(Err(..))` when the bound
-    /// cannot pay the network's fee. `Err(..)` when a fee is unknown (a provider failed, or the two
-    /// priority fees are far apart): nothing is prepared, and no dry run is recorded as failed.
+    /// `maxFeePerGas` and `maxPriorityFeePerGas`: twice the higher base fee plus the priority fee
+    /// ([`crate::pair::Pair::priority_fee`]: the lower of the two, clamped to the network's floor
+    /// and to its multiple of the base fee), capped by the declared bound; above a cancel's `floor`
+    /// by an eighth (a replacement must pay more), so a cancel's tip is never below the clamped tip
+    /// either. `Ok(Err(..))` when the bound cannot pay the network's fee. `Err(..)` when a fee is
+    /// unknown (a provider failed, or the two priority fees differ beyond the declared tolerance):
+    /// nothing is prepared, and no dry run is recorded as failed.
     async fn fees(
         &self,
         floor: Option<(u128, u128)>,
-    ) -> Result<Result<(u128, u128), String>, String> {
+    ) -> Result<Result<(u128, u128), String>, Read> {
         let mut base = 0u128;
         for p in [&self.pair.a, &self.pair.b] {
             let h = p
                 .header(At::Latest)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or("no latest block")?;
+                .await?
+                .ok_or_else(|| Read::Unavailable(format!("{}: no latest block", p.name())))?;
             base = base.max(h.base_fee.unwrap_or(0));
         }
-        let mut priority = self.pair.priority_fee(base).await.map_err(read_err)?;
+        let mut priority = self.pair.priority_fee(base, &self.gas.fees).await?;
         let mut max_fee = base.saturating_mul(2).saturating_add(priority);
         if let Some((f, p)) = floor {
             priority = priority.max(p.saturating_add(p / 8).saturating_add(1));
