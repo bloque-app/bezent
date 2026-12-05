@@ -973,6 +973,24 @@ impl<R: Rpc> Submitter<'_, R> {
         Ok(Ok(tx))
     }
 
+    /// The signer refused intent `intent_id` as over its network's fee ceilings
+    /// (GHSA-4m53-4h57-cq3m): an honest endpoint never builds such bytes, so it is config drift
+    /// or a compromised builder, and on-call must see it before the deadline. A delivery anomaly,
+    /// once per intent however often the intent is retried, holds the delivery for review and
+    /// pauses nothing.
+    async fn over_ceiling_anomaly(&self, intent_id: i64, reason: &str) -> Result<(), sqlx::Error> {
+        if !reason.contains(bezent_signer::signer::OVER_CEILING_MARK) {
+            return Ok(());
+        }
+        signal::anomaly_once(
+            self.pool,
+            &format!("{}:intent:{intent_id}:over-ceiling", self.network),
+            json!({"spec": "REQ-AR-3, INV-9", "network": self.network, "intent": intent_id,
+                   "reason": reason}),
+        )
+        .await
+    }
+
     /// Signs signing intent `intent_id`, persists the signed bytes, then submits them. See the
     /// module documentation.
     pub async fn sign_and_submit(&self, intent_id: i64) -> Result<Submitted, sqlx::Error> {
@@ -1055,6 +1073,7 @@ impl<R: Rpc> Submitter<'_, R> {
                 ..
             }) => (key, scheme, public_key, signature),
             Ok(Response::Refused { spec, reason, .. }) => {
+                self.over_ceiling_anomaly(intent_id, &reason).await?;
                 return Ok(Submitted::NotSigned(format!(
                     "the signer refused ({spec}): {reason}"
                 )));

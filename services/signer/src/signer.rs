@@ -212,6 +212,11 @@ pub enum Refusal {
     },
 }
 
+/// What a refusal's text carries when it is an [`Refusal::OverCeiling`] one (GHSA-4m53-4h57-cq3m):
+/// the endpoints, which see the refusal as text over the link, record a delivery anomaly for it,
+/// once per intent. The signer itself holds no write on that signal.
+pub const OVER_CEILING_MARK: &str = "over-ceiling";
+
 impl Refusal {
     /// The spec id that refuses.
     pub fn spec(&self) -> &'static str {
@@ -342,8 +347,8 @@ impl fmt::Display for Refusal {
             ),
             Self::OverCeiling { network, why } => write!(
                 f,
-                "{spec} (INV-9): the transaction's fees, gas or tip are past network {network}'s \
-                 ceilings: {why}"
+                "{spec} (INV-9, {OVER_CEILING_MARK}): the transaction's fees, gas or tip are past \
+                 network {network}'s ceilings: {why}"
             ),
         }
     }

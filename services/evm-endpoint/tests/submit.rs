@@ -655,3 +655,67 @@ async fn ac_i1_2_a_signature_of_another_key_pauses_the_bridge(
     assert!(matches!(answer, Submitted::NotSigned(_)), "{answer:?}");
     assert_eq!(f.compromises().await, 1);
 }
+
+/// GHSA-4m53-4h57-cq3m, review Low 2: the signer refuses a payout past its network's fee ceilings
+/// (here a gas ceiling below the payout's gas); an honest endpoint never builds one, so the
+/// refusal raises a delivery anomaly, once per intent however often the intent is retried. It
+/// signs nothing, raises no compromise alert and pauses nothing.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_4m53_an_over_ceiling_refusal_raises_one_non_pausing_anomaly_per_intent(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let mut f = Fixture::new(pool, connect.clone(), 5).await;
+    let (link, _) = common::start_signer_with(
+        &connect,
+        contracts(),
+        common::NETWORK,
+        common::CHAIN_ID,
+        common::KEY,
+        json!({"max_gas": 1000}),
+    )
+    .await;
+    f.link = link;
+
+    let mut intents = Vec::new();
+    for n in [21, 22] {
+        let order = f.order_payout(reference(n), beneficiary(), 700).await;
+        let prepared = f.submitter().prepare(order).await.unwrap();
+        intents.push(
+            f.signing_intent("payout", Some(reference(n).as_slice()), &prepared, 700)
+                .await,
+        );
+    }
+
+    // Three attempts of the first intent: refused each time, one anomaly in all.
+    for _ in 0..3 {
+        let Submitted::NotSigned(why) = f.submitter().sign_and_submit(intents[0]).await.unwrap()
+        else {
+            panic!("signed a payout past the gas ceiling");
+        };
+        assert!(why.contains("over-ceiling") && why.contains("gas"), "{why}");
+    }
+    assert_eq!(anomalies(&f).await, 1);
+    // Another intent is another anomaly, and also only one.
+    for _ in 0..2 {
+        let answer = f.submitter().sign_and_submit(intents[1]).await.unwrap();
+        assert!(matches!(answer, Submitted::NotSigned(_)), "{answer:?}");
+    }
+    assert_eq!(anomalies(&f).await, 2);
+    let named: i64 = f
+        .count(&format!(
+            "SELECT count(*) FROM event_log WHERE kind = 'delivery-anomaly' \
+             AND payload ->> 'network' = 'polygon' AND payload ->> 'intent' = '{}'",
+            intents[0]
+        ))
+        .await;
+    assert_eq!(named, 1);
+    // Nothing signed, no compromise, no pause.
+    assert_eq!(signatures(&f).await, 0);
+    assert_eq!(f.compromises().await, 0);
+    assert_eq!(
+        f.count("SELECT count(*) FROM event_log WHERE kind = 'pause-requested'")
+            .await,
+        0
+    );
+}

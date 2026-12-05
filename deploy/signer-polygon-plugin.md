@@ -74,7 +74,11 @@ the endpoint's own transactions.
 ```
 
 A transaction past a ceiling is refused (`REQ-AR-3`), as a cancel past `cancel_max_fee_per_gas` is: nothing is
-signed, and the endpoint is told which ceiling and by how much. Raise the ceiling with the endpoint's own bound, never past what the delivery account's
+signed, and the endpoint is told which ceiling and by how much. The endpoint records a `delivery-anomaly` for it, once per intent however
+often it retries (non-pausing: the transfer goes to review before its deadline; `deploy/runbooks/alerts.md`, "Over-ceiling
+refusal"). A production EVM network must declare a non-zero `max_priority_fee_per_gas` and `max_fee_per_gas`: the endpoint
+floors the tip (25 gwei on Polygon), so a zero ceiling would refuse every payout, and the signer refuses to start with one.
+Only the Kreivo `max_tip` may be `"0"`. Raise the ceiling with the endpoint's own bound, never past what the delivery account's
 float can pay.
 
 ### The Polygon key in the Vault signing plugin

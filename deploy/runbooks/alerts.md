@@ -97,6 +97,19 @@ its threshold pages once on crossing, then once a day while it stays above; back
 logged (an `event_log` entry, no page), and the next crossing pages at once. `unpaired-direction` and
 `origin-token-upgraded` have no threshold: each observation pages once.
 
+**Over-ceiling refusal** (GHSA-4m53-4h57-cq3m; a `delivery-anomaly`, not a page kind, and **not a pause**). The signer
+refuses a payout, mint or refund mint whose fee, gas, tip, weight or storage deposit limit is past the network's declared
+ceilings (`signer.json`; `deploy/signer-polygon-plugin.md`, "Fee ceilings"). An honest endpoint never builds such bytes, so
+this is config drift (the endpoint's `[gas]` was raised and the signer's ceiling was not) or a compromised endpoint. The
+signer holds no write on the anomaly signal, so the endpoint that sees the refusal records it: one `delivery-anomaly` per
+intent (`dedupe` `<network>:intent:<id>:over-ceiling`, `reason` carrying `over-ceiling` and the ceiling and the amount
+over), however many times the intent is retried. The core surfaces it: the transfer goes to review at once, before its
+deadline, with the existing `INV-8` ERROR line (`an endpoint recorded a delivery anomaly for this transfer`). Nothing is
+signed, refunded or paused. Look it up with
+`SELECT seq, payload FROM event_log WHERE kind = 'delivery-anomaly' AND payload ->> 'dedupe' LIKE '%:over-ceiling'`; the
+response is `pages/float-top-up.md` for a gas spike (raise the ceilings with the endpoint's) and `pages/key-compromise.md`
+if the ceilings did not change and the bytes did.
+
 Platform alarms with no kind (`pages/platform.md`): a service not running, the store unreachable, the signer refusing an
 unauthenticated caller, the database's storage and CPU.
 

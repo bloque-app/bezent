@@ -1284,9 +1284,15 @@ fn resolve_ceilings(n: &Network) -> Result<Ceilings, ConfigError> {
     let max_storage_deposit_limit =
         decimal("max_storage_deposit_limit", &n.max_storage_deposit_limit)?;
     // A ceiling of zero where nothing can cost zero would refuse every payout or mint: a mistake,
-    // refused here rather than met at the first delivery. A tip of zero is the endpoint's own.
+    // refused here rather than met at the first delivery. The EVM priority fee is one of them: the
+    // endpoint floors the tip (25 gwei on Polygon), so a zero ceiling refuses every payout. A tip
+    // of zero is the issuing network's own (`max_tip`, the endpoint takes none) and is accepted.
     for (field, zero) in [
         ("max_fee_per_gas", max_fee_per_gas == Some(0)),
+        (
+            "max_priority_fee_per_gas",
+            max_priority_fee_per_gas == Some(0),
+        ),
         ("max_gas", n.max_gas == Some(0)),
         ("max_ref_time", n.max_ref_time == Some(0)),
         ("max_proof_size", n.max_proof_size == Some(0)),

@@ -567,6 +567,8 @@ async fn ghsa_4m53_a_production_network_without_its_ceilings_refuses_to_start(
     // Zero where nothing costs zero, and not a decimal count.
     for (network, field, value) in [
         (1, "max_fee_per_gas", serde_json::json!("0")),
+        // The endpoint floors the tip, so a zero priority ceiling would refuse every payout.
+        (1, "max_priority_fee_per_gas", serde_json::json!("0")),
         (1, "max_gas", serde_json::json!(0)),
         (0, "max_ref_time", serde_json::json!(0)),
         (0, "max_proof_size", serde_json::json!(0)),
