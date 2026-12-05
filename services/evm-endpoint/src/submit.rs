@@ -647,7 +647,7 @@ impl<R: Rpc> Submitter<'_, R> {
             let h = p
                 .header(At::Latest)
                 .await?
-                .ok_or_else(|| Read::Unavailable(format!("{}: no latest block", p.name())))?;
+                .ok_or_else(|| Read::unavailable(format!("{}: no latest block", p.name())))?;
             base = base.max(h.base_fee.unwrap_or(0));
         }
         let mut priority = self.pair.priority_fee(base, &self.gas.fees).await?;

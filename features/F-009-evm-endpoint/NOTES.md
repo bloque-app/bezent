@@ -236,7 +236,28 @@ watermark, every arrival and every payout proof. Fixed:
 - **L3**: the search for a gap to retry walks the distinct gaps through the `gap` rows' index, at most 256 per pass,
   going on where the last search stopped; it never scans or groups every `gap` row.
 
-Left: a watched token's own logs still have to fit a provider's cap one block at a time (gas bounds them to a few
+**Fix round 3** (review r10-evm-final2, 2026-12-05):
+
+- **A, the other stream only after a beat**: the other tokens' stream runs only in a pass whose walk reached the
+  final point, right after that pass's beat. A pass whose pair failed (a gap, no final point) does not run it: its
+  reads would go through the same failing pair, and with no beat before them one hanging provider could push the
+  health check past its allowance over two failing passes. The next pass that reaches the final point reads what the
+  stream owes. So budget and one read (at most 50 s + 65 s) always follow a beat and fit the 120 s allowance.
+- **B, grow back after a streak**: the walk doubles its range size only after `GROW_AFTER` (4) ranges read in a row
+  at the current size; any failure starts the count again. Under a flood that fails every range wider than `n`
+  blocks, the walk settles at or under `n` and pays one failed read per four good ones, not one per good read (at a
+  30 s timeout and `n` = 16: about 1.3 blocks/s instead of 0.4, against Polygon's 0.5).
+- **C, refusals by kind**: a failed connection or a rate limit is told by the transport's own types (reqwest's
+  failure to connect, the HTTP status 429: `rpc::Fault` on `RpcError` and `pair::Read::Unavailable`), never by the
+  error's text, which carries a JSON-RPC error's message verbatim; a provider whose message says "HTTP 429" is halved
+  like any other failure. A range refused `REFUSALS_BEFORE_HALVING` (3) times in a row from the same block is still a
+  gap (no beat, the next pass reads through another pair), and the next try reads it at half the size, so no kind of
+  failure holds the walk at one size for good.
+
+Left: a gap retry of the other tokens' stream is not budgeted and runs before its forward reads, so many due gaps
+whose retries time out can starve the forward reads (review r10 D; visible in `other_token_lag_blocks`); a follow-up.
+The other stream does not yet halve a range refused again and again (it records the gap and retries it later).
+A watched token's own logs still have to fit a provider's cap one block at a time (gas bounds them to a few
 thousand per block on Polygon today); a stream of junk an attacker pays for, if the providers answer it, is still
 recorded; the deployment's configuration must declare the three priority fee keys before this build starts on a
 production network.

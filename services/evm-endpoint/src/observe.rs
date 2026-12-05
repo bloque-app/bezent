@@ -21,14 +21,19 @@
 //! point in ranges of at most `max_range` blocks, and records each range with its observations in
 //! one transaction. A range that fails is read again in halves, down to one block, whatever the
 //! failure, unless no connection to a provider could be made or a provider limits the rate
-//! ([`size_cannot_help`]): a provider that cannot answer a heavy range answers with a cap, a
-//! timeout, a 5xx or words of its own, and only halving tells them apart (GHSA-36gm-47hq-pfx7,
-//! final review H1). Each halving ends the step ([`Step::Narrowed`]) and the next step goes on at
-//! the halved size, which [`Memory`] keeps from pass to pass; each range read doubles the next
-//! one's size back up to `max_range`. So a range that fails costs at most `halvings(max_range)`
-//! more reads (7 at 100 blocks) before it is read or is one block. A block that cannot be read
-//! alone, and a range no provider could be connected to, is recorded as a **gap**, and the step
-//! stops there; the next step reads it again, which is how the gap is filled from history. The
+//! ([`Fault::size_cannot_help`], told by the transport's kind of failure, never by its text): a
+//! provider that cannot answer a heavy range answers with a cap, a timeout, a 5xx or words of its
+//! own, and only halving tells them apart (GHSA-36gm-47hq-pfx7, final review H1, C). Each halving
+//! ends the step ([`Step::Narrowed`]) and the next step goes on at the halved size, which
+//! [`Memory`] keeps from pass to pass; [`GROW_AFTER`] ranges read in a row at one size double it,
+//! back up to `max_range`, so a flood that fails every range wider than some size has the walk
+//! settle at or under it instead of failing every other read (final review B). So a range that
+//! fails costs at most `halvings(max_range)` more reads (7 at 100 blocks) before it is read or is
+//! one block. A block that cannot be read alone, and a range no provider could be connected to, is
+//! recorded as a **gap**, and the step stops there; the next step reads it again, which is how the
+//! gap is filled from history. A range refused [`REFUSALS_BEFORE_HALVING`] times in a row at the
+//! same block (a failed connection, a rate limit) is still a gap, but the next try reads it at
+//! half the size, so no kind of failure holds the walk at one size for good (final review C). The
 //! store refuses a read range that starts past the watermark, so nothing moves past a gap.
 //!
 //! **Only what no stranger can multiply holds the watermark** (GHSA-36gm-47hq-pfx7): the queries
@@ -52,7 +57,8 @@
 //! tries is spent; then it is given up and recorded as a read anomaly a person sees
 //! (`ops_observables()`). Nothing in it holds the watermark, an arrival of an admitted token, or a
 //! proof. The stream is not part of [`Follower::step`]: the loop runs it
-//! ([`Follower::step_other`]) after the payouts and the proofs. Its budget is a time after which
+//! ([`Follower::step_other`]) after the payouts and the proofs, and only in a pass that reached the
+//! final point (final review A). Its budget is a time after which
 //! it starts no read; a read already started runs to its end or to [`OtherBounds::read_limit`], and
 //! either way is recorded, as a range read or as a gap's try (final review M1). How far it lags the
 //! watermark is `ops_observables()`'s `other_token_lag_blocks`. A `Transfer` from the vault of a
@@ -95,7 +101,7 @@ use crate::fee;
 use crate::network::Declarations;
 use crate::pair::{Pair, Read};
 use crate::reserve;
-use crate::rpc::{CONNECTION_FAILED, Header, Log, LogQuery, REQUEST_TIMEOUT, Rpc};
+use crate::rpc::{Fault, Header, Log, LogQuery, REQUEST_TIMEOUT, Rpc};
 use crate::store::{self, Head, hex0x, i64_of};
 
 /// One observation to record.
@@ -522,18 +528,25 @@ pub struct Failure {
     /// The reason, recorded with a gap.
     pub reason: String,
     /// Whether the range is read again in halves: every failure of a provider but a failed
-    /// connection or a rate limit ([`size_cannot_help`]), every disagreement (`DEC-12`), and every
-    /// answer that cannot be used (a removed log, a log at another hash), since a smaller range
-    /// leaves the block that fails alone and reads the rest (GHSA-36gm-47hq-pfx7, final review H1).
+    /// connection or a rate limit ([`Fault::size_cannot_help`]), every disagreement (`DEC-12`), and
+    /// every answer that cannot be used (a removed log, a log at another hash), since a smaller
+    /// range leaves the block that fails alone and reads the rest (GHSA-36gm-47hq-pfx7, final
+    /// review H1).
     pub split: bool,
+    /// Whether a provider refused the request for a reason that says nothing about its size, as the
+    /// transport saw it (a failed connection, a rate limit: [`Fault::size_cannot_help`]). Such a
+    /// range is a gap at once; the walk halves it only after [`REFUSALS_BEFORE_HALVING`] in a row
+    /// at the same block (final review C).
+    pub refused: bool,
 }
 
 impl Failure {
-    /// A failure that halving cannot help: no provider could be connected to, or the store failed.
+    /// A failure that halving cannot help, and no provider's refusal: the store failed.
     pub fn whole(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
             split: false,
+            refused: false,
         }
     }
 
@@ -542,17 +555,21 @@ impl Failure {
         Self {
             reason: reason.into(),
             split: true,
+            refused: false,
         }
     }
 
-    fn of(e: Read) -> Self {
-        let split = match &e {
-            Read::Disagree(_) => true,
-            Read::Unavailable(why) => !size_cannot_help(why),
+    /// From a cross-checked read: by the transport's kind of failure, never by the words, which
+    /// can be a provider's own (final review C).
+    pub fn of(e: Read) -> Self {
+        let refused = match &e {
+            Read::Disagree(_) => false,
+            Read::Unavailable(_, fault) => Fault::size_cannot_help(*fault),
         };
         Self {
             reason: e.to_string(),
-            split,
+            split: !refused,
+            refused,
         }
     }
 }
@@ -563,24 +580,31 @@ impl fmt::Display for Failure {
     }
 }
 
-/// Whether a provider's error says nothing about the size of what was asked, so a smaller range
-/// would fail alike: no connection to it could be made ([`CONNECTION_FAILED`]: its name, the
-/// connection, the TLS handshake), or it limits the rate (HTTP 429), where more, smaller requests
-/// only make it worse. Every other failure is read again in halves (GHSA-36gm-47hq-pfx7, final
-/// review H1): a public provider answers a range too heavy for it with a timeout, a 5xx, a cap in
-/// words of its own, or a reset, and no list of words recognises them all.
-pub fn size_cannot_help(error: &str) -> bool {
-    error.contains(CONNECTION_FAILED) || error.contains("HTTP 429")
-}
+/// How many ranges the walk reads in a row at one size before it doubles the size (final review
+/// B). A flood that fails every range wider than some size `n` then costs one failed read per
+/// `GROW_AFTER` good ones once the walk has settled at or under `n`, not one per good read: at 30 s
+/// a failed read and `n` = 16, the walk reads about 48 blocks per 38 s (1.3 blocks/s) where it read
+/// 12 per 32 s (0.4 blocks/s), slower than Polygon's 0.5.
+pub const GROW_AFTER: u64 = 4;
+
+/// How many times in a row a range from the same block may be refused for a reason that says
+/// nothing about its size (a failed connection, a rate limit) before the walk tries it at half the
+/// size anyway (final review C). Each is still a gap, and the next pass reads through another pair.
+pub const REFUSALS_BEFORE_HALVING: u64 = 3;
 
 /// What the follower keeps from one pass to the next in one running endpoint (GHSA-36gm-47hq-pfx7):
 /// the size the walk reads its next range at, so a range narrowed for a failure is not widened again
-/// before a read succeeds; and where the other tokens' stream's search for a gap to retry goes on.
-/// Lost at a restart, which starts again at `max_range` and at the lowest gap.
+/// before [`GROW_AFTER`] reads in a row succeed at it (final review B); how many times in a row the
+/// same block was refused (final review C); and where the other tokens' stream's search for a gap
+/// to retry goes on. Lost at a restart, which starts again at `max_range` and at the lowest gap.
 #[derive(Debug, Default)]
 pub struct Memory {
     /// The walk's next range size; 0 is `max_range`.
     size: AtomicU64,
+    /// Ranges read in a row at that size.
+    streak: AtomicU64,
+    /// The block the walk was last refused at, and how many times in a row.
+    refused: Mutex<Option<(u64, u64)>>,
     /// The last gap the search reached (its first and last block), `None` from the start.
     gap_after: Mutex<Option<(u64, u64)>>,
 }
@@ -593,8 +617,42 @@ impl Memory {
         }
     }
 
+    /// A new size, with no read at it yet.
     fn set_size(&self, size: u64) {
         self.size.store(size.max(1), Ordering::Relaxed);
+        self.streak.store(0, Ordering::Relaxed);
+    }
+
+    /// One more range read at the current size: how many in a row now.
+    fn read_one(&self) -> u64 {
+        self.streak.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// A failure: the streak starts again.
+    fn break_streak(&self) {
+        self.streak.store(0, Ordering::Relaxed);
+    }
+
+    /// One more refusal of a range from `at`: how many in a row there now.
+    fn refused_at(&self, at: u64) -> u64 {
+        let mut r = self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = match *r {
+            Some((block, n)) if block == at => n + 1,
+            _ => 1,
+        };
+        *r = Some((at, n));
+        n
+    }
+
+    /// Anything but a refusal: the count starts again.
+    fn clear_refusals(&self) {
+        *self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     fn gap_after(&self) -> Option<(u64, u64)> {
@@ -739,11 +797,13 @@ impl<R: Rpc> Follower<'_, R> {
     /// range that fails for a reason a smaller one may not have ([`Failure::split`]) halves the
     /// size and ends the step ([`Step::Narrowed`]), so the loop beats the health check while a
     /// heavy range is narrowed and the next step goes on at the halved size; only a block that
-    /// cannot be read alone, or a range no provider could be connected to, is a gap
-    /// (GHSA-36gm-47hq-pfx7, final review H1). Each range read doubles the next one's size, back
-    /// up to `max_range`. So a range costs at most `halvings(max_range)` failed reads before it is
-    /// read or is one block (7 at 100 blocks), and a step records at most `max_ranges_per_step`
-    /// ranges.
+    /// cannot be read alone, or a range a provider refused ([`Failure::refused`]), is a gap
+    /// (GHSA-36gm-47hq-pfx7, final review H1). [`GROW_AFTER`] ranges read in a row at one size
+    /// double it, back up to `max_range`; any failure starts that count again (final review B).
+    /// A range refused [`REFUSALS_BEFORE_HALVING`] times in a row from the same block is a gap
+    /// still, and the next try reads it at half the size (final review C). So a range costs at
+    /// most `halvings(max_range)` failed reads before it is read or is one block (7 at 100
+    /// blocks), and a step records at most `max_ranges_per_step` ranges.
     async fn walk(&self, head: &Header) -> Result<Step, sqlx::Error> {
         let watermark = store::watermark(self.pool, self.network).await?;
         let mut next = watermark.map_or(self.start_block, |w| w + 1);
@@ -764,12 +824,18 @@ impl<R: Rpc> Follower<'_, R> {
                         .await?;
                     next = last + 1;
                     ranges += 1;
-                    size = size.saturating_mul(2).min(full);
-                    self.memory.set_size(size);
+                    self.memory.clear_refusals();
+                    // Final review B: grown only after `GROW_AFTER` reads in a row at this size, so
+                    // a size that just failed is not tried again after a single read.
+                    if size < full && self.memory.read_one() >= GROW_AFTER {
+                        size = size.saturating_mul(2).min(full);
+                        self.memory.set_size(size);
+                    }
                 }
-                Err(Failure { reason, split }) if split && last > next => {
+                Err(Failure { reason, split, .. }) if split && last > next => {
                     size = (last - next).div_ceil(2);
                     self.memory.set_size(size);
+                    self.memory.clear_refusals();
                     tracing::info!(
                         network = self.network,
                         first = next,
@@ -784,7 +850,9 @@ impl<R: Rpc> Follower<'_, R> {
                         reason,
                     });
                 }
-                Err(Failure { reason, .. }) => {
+                Err(Failure {
+                    reason, refused, ..
+                }) => {
                     tracing::warn!(
                         network = self.network,
                         first = next,
@@ -793,6 +861,26 @@ impl<R: Rpc> Follower<'_, R> {
                         "REQ-OB-3: a range could not be read; recorded as a gap, to be filled before anything after it"
                     );
                     store::record_gap(self.pool, self.network, next, last, head, &reason).await?;
+                    self.memory.break_streak();
+                    if !refused {
+                        self.memory.clear_refusals();
+                    } else if self.memory.refused_at(next) >= REFUSALS_BEFORE_HALVING && last > next
+                    {
+                        // Final review C: no kind of failure holds the walk at one size for good. The
+                        // range is still a gap now (the pass does not beat, and the next pass reads
+                        // through another pair); the next try reads it at half the size.
+                        let halved = (last - next).div_ceil(2);
+                        self.memory.set_size(halved);
+                        self.memory.clear_refusals();
+                        tracing::info!(
+                            network = self.network,
+                            first = next,
+                            last,
+                            size = halved,
+                            refusals = REFUSALS_BEFORE_HALVING,
+                            "REQ-OB-3: a range was refused again and again; the next try reads it in halves"
+                        );
+                    }
                     return Ok(Step::Gap {
                         first: next,
                         last,
@@ -812,7 +900,7 @@ impl<R: Rpc> Follower<'_, R> {
     /// The other tokens' stream (module documentation, "Other tokens"): from where it stopped to
     /// the watermark, in ranges recorded in `other_token_ranges`, never in `observation_ranges`,
     /// under the latest final head the store holds. The loop calls it after the payouts and the
-    /// proofs (review finding 3).
+    /// proofs (review finding 3), only in a pass that reached the final point (final review A).
     ///
     /// No read starts once `bounds.budget` has passed; a read that started runs to its end or to
     /// `bounds.read_limit`, and is recorded either way: what it read, or a failed try of its range
@@ -874,7 +962,7 @@ impl<R: Rpc> Follower<'_, R> {
                     failures += 1;
                     size = (last - next).div_ceil(2);
                 }
-                Err(Failure { reason, split }) => {
+                Err(Failure { reason, split, .. }) => {
                     tracing::warn!(
                         network = self.network,
                         first = next,
@@ -966,7 +1054,7 @@ impl<R: Rpc> Follower<'_, R> {
             Ok(found) => {
                 self.record_other(gap.first, gap.last, head, found).await?;
             }
-            Err(Failure { reason, split }) if split && gap.last > gap.first => {
+            Err(Failure { reason, split, .. }) if split && gap.last > gap.first => {
                 tracing::info!(
                     network = self.network,
                     first = gap.first,

@@ -1047,35 +1047,59 @@ async fn ghsa_36gm_inv_14_a_reference_flood_never_holds_the_watermark_and_payout
     assert_eq!(other_gaps(&f).await, [(n(flooded), n(flooded))]);
 }
 
-/// GHSA-36gm-47hq-pfx7 (final review H1): only a failed connection (its name, the connection, the
-/// TLS handshake) or a rate limit is never read again in halves; every other failure is, since a
-/// provider that cannot answer a heavy range may say so in any words.
+/// GHSA-36gm-47hq-pfx7 (final review H1, C): only a failed connection or a rate limit, as the
+/// transport saw it, is never halved; every other failure is, since a provider that cannot answer a
+/// heavy range may say so in any words. The kind is never read from the words: a provider's message
+/// that says "HTTP 429" or "the connection failed" is halved like any other.
 #[test]
-fn ghsa_36gm_final_h1_only_a_failed_connection_or_a_rate_limit_is_never_halved() {
-    use bezent_evm_endpoint::observe::size_cannot_help;
-    for (text, whole) in [
+fn ghsa_36gm_final_c_only_a_failed_connection_or_a_rate_limit_by_kind_is_never_halved() {
+    use bezent_evm_endpoint::observe::Failure;
+    use bezent_evm_endpoint::pair::Read;
+    use bezent_evm_endpoint::rpc::Fault;
+    for (text, fault, refused) in [
         (
             "a: eth_getLogs: transport error: the connection failed",
+            Fault::Connect,
             true,
         ),
-        ("a: eth_getLogs: HTTP 429", true),
-        ("a: eth_getLogs: the request timed out", false),
-        ("a: eth_getLogs: HTTP 502", false),
-        ("a: eth_getLogs: HTTP 503", false),
-        ("a: eth_getLogs: transport error", false),
-        ("a: eth_getLogs: error -32603: Request timeout", false),
+        ("a: eth_getLogs: HTTP 429", Fault::RateLimited, true),
+        // The same words, from a provider's own message: no kind.
         (
-            "a: eth_getLogs: error -32000: query exceeds max results 20000",
+            "a: eth_getLogs: transport error: the connection failed",
+            Fault::Other,
             false,
         ),
+        ("a: eth_getLogs: HTTP 429", Fault::Other, false),
+        (
+            "a: eth_getLogs: error -32005: HTTP 429 too many requests",
+            Fault::Other,
+            false,
+        ),
+        (
+            "a: eth_getLogs: error -32000: upstream: the connection failed",
+            Fault::Other,
+            false,
+        ),
+        ("a: eth_getLogs: the request timed out", Fault::Other, false),
+        ("a: eth_getLogs: HTTP 502", Fault::Other, false),
+        ("a: eth_getLogs: HTTP 503", Fault::Other, false),
+        ("a: eth_getLogs: transport error", Fault::Other, false),
         (
             "a: eth_getLogs: error -32005: query returned more than 10000 results",
+            Fault::Other,
             false,
         ),
-        ("a: eth_getLogs: too many requests", false),
     ] {
-        assert_eq!(size_cannot_help(text), whole, "{text}");
+        let f = Failure::of(Read::Unavailable(text.into(), fault));
+        assert_eq!(
+            (f.refused, f.split),
+            (refused, !refused),
+            "{text} {fault:?}"
+        );
+        assert!(f.reason.contains(text), "{f:?}");
     }
+    let f = Failure::of(Read::Disagree("HTTP 429".into()));
+    assert_eq!((f.refused, f.split), (false, true));
 }
 
 /// GHSA-36gm-47hq-pfx7 (final review H1): anyone can send the vault zero-value transfers of the
@@ -1138,6 +1162,15 @@ async fn ghsa_36gm_final_h1_a_range_too_heavy_for_a_provider_never_holds_the_wat
         arrivals += 1;
         f.chain.finalize(last);
         f.chain.fail_wide_logs(Some((7, reason)));
+        // A new process for each kind of failure, at `max_range`: a walk that remembers a narrowed
+        // size reads under it until `GROW_AFTER` reads in a row widen it (final review B).
+        let memory = Memory::default();
+        let follower = || Follower {
+            max_range: 100,
+            max_ranges_per_step: 20,
+            memory: &memory,
+            ..f.follower()
+        };
         // The most steps in a row that narrowed with nothing read: a range's halvings.
         let watermark = || bezent_evm_endpoint::store::watermark(&f.endpoint, NETWORK);
         let (mut narrowed_in_a_row, mut most_in_a_row) = (0, 0);
@@ -1191,18 +1224,24 @@ async fn ghsa_36gm_final_h1_a_range_too_heavy_for_a_provider_never_holds_the_wat
         );
     }
 
-    // A failed connection, or a rate limit, says nothing of the range: a gap of it at once, never
-    // halved (a new process, at `max_range`).
-    for reason in [
-        "a: eth_getLogs: transport error: the connection failed",
-        "a: eth_getLogs: HTTP 429",
+    // A failed connection, or a rate limit, as the transport saw it, says nothing of the range: a
+    // gap of it at once, not halved (a new process, at `max_range`).
+    for (reason, fault) in [
+        (
+            "a: eth_getLogs: transport error: the connection failed",
+            bezent_evm_endpoint::rpc::Fault::Connect,
+        ),
+        (
+            "a: eth_getLogs: HTTP 429",
+            bezent_evm_endpoint::rpc::Fault::RateLimited,
+        ),
     ] {
         let block = f.chain.mine().number;
         for _ in 0..19 {
             f.chain.mine();
         }
         f.chain.finalize(block + 19);
-        f.chain.fail_wide_logs(Some((7, reason)));
+        f.chain.fail_wide_logs_as(Some((7, reason, fault)));
         let fresh = Memory::default();
         let step = Follower {
             max_range: 100,
@@ -1706,4 +1745,262 @@ async fn ghsa_36gm_final_l3_the_gap_search_is_bounded_and_goes_on_where_it_stopp
         search(Some((16, 16)), 256).await.unwrap(),
         GapSearch::NoneAfter
     );
+}
+
+/// GHSA-36gm-47hq-pfx7 (final review A): the other tokens' stream runs only in a pass whose walk
+/// reached the final point, right after that pass's beat. A pass whose pair failed (here a
+/// provider that hangs: the walk's reads time out, and the stream's broad query never answers)
+/// reads nothing for the stream, even with the largest budget the configuration allows (50 s) and
+/// the service's read limit (65 s): its reads would go through the same failing pair. So passes
+/// that fail in a row add none of the stream's time to the time without a beat, which stays within
+/// the health allowance; the next pass that reaches the final point reads what the stream owes.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_final_a_the_other_stream_never_runs_in_a_pass_whose_pair_failed(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    use std::sync::Mutex;
+
+    use bezent_evm_endpoint::observe::OTHER_READ_LIMIT;
+    use bezent_evm_endpoint::pass::{self, OtherBounds};
+    let f = Fixture::new(pool, connect, 3).await;
+    assert_eq!(caught_up(&f).await, Step::CaughtUp { watermark: 2 });
+    let other_rows = || f.count("SELECT count(*) FROM other_token_ranges");
+    let frontier = || bezent_evm_endpoint::store::other_frontier(&f.endpoint, NETWORK);
+    assert_eq!(frontier().await.unwrap(), Some(2));
+    // The watermark moves on without the stream, which then owes blocks 3 to 7: a stream that
+    // ran would read them.
+    f.advance(5);
+    while let Step::Read { .. } = f.follower().step().await.unwrap() {}
+    let before = other_rows().await;
+
+    // A provider of the pair hangs.
+    f.chain.hang_unaddressed_logs(true);
+    f.chain
+        .fail_wide_logs(Some((0, "a: eth_getLogs: the request timed out")));
+    f.advance(3);
+    let bounds = OtherBounds {
+        budget: Duration::from_millis(50_000),
+        read_limit: OTHER_READ_LIMIT,
+        max_tries: 24,
+    };
+    let (follower, submitter, prover) = (f.follower(), f.submitter(), f.prover());
+    let beats = Mutex::new(Vec::new());
+    let started = Instant::now();
+    for n in 0..4 {
+        let ran = tokio::time::timeout(
+            Duration::from_secs(10),
+            pass::run(&follower, &submitter, &prover, bounds, || {
+                beats.lock().unwrap().push(Instant::now());
+            }),
+        )
+        .await
+        .expect("a failing pass reads nothing for the stream, so it never waits on its read limit")
+        .unwrap();
+        assert!(!ran.caught_up && ran.provider_failed, "pass {n}: {ran:?}");
+    }
+    let ended = Instant::now();
+    assert_eq!(
+        other_rows().await,
+        before,
+        "no other-token read in a pass whose pair failed"
+    );
+    assert_eq!(frontier().await.unwrap(), Some(2));
+    // The longest time with no beat across the four failing passes: none of it is the stream's
+    // (its budget alone is 50 s, one read 65 s; the allowance is three polls and 120 s).
+    let mut marks = vec![started];
+    marks.extend(beats.lock().unwrap().iter().copied());
+    marks.push(ended);
+    let longest = marks.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+    assert!(longest < Duration::from_secs(5), "{longest:?}");
+
+    // The pair answers again: the pass reaches the final point, beats, and only then the stream
+    // reads what it owes.
+    f.chain.hang_unaddressed_logs(false);
+    f.chain.fail_wide_logs(None);
+    let beat_at = Mutex::new(None);
+    let ran = pass::run(&follower, &submitter, &prover, bounds, || {
+        *beat_at.lock().unwrap() = Some(Instant::now());
+    })
+    .await
+    .unwrap();
+    assert!(ran.caught_up && !ran.provider_failed, "{ran:?}");
+    assert!(beat_at.lock().unwrap().is_some());
+    assert!(other_rows().await > before);
+    assert_eq!(frontier().await.unwrap(), Some(f.chain.latest()));
+}
+
+/// GHSA-36gm-47hq-pfx7 (final review B): under a sustained flood that fails every read wider than
+/// 16 blocks, the walk settles at a size of at most 16 and widens it again only after
+/// `GROW_AFTER` reads in a row, so it pays one failed read per `GROW_AFTER` good ones, not one per
+/// good read. Simulated: a failed read costs 30 s (a provider's timeout), a good one 2 s, a pass at
+/// the final point waits 2 s, and the chain makes a block every 2 s from a backlog of 300 blocks.
+/// The walk catches up (within one settled range of the final point) and keeps pace; widening after
+/// every read would cost 30 s per 12 blocks read (0.4 blocks/s), slower than the chain, and it
+/// would never catch up.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_final_b_under_a_flood_the_walk_settles_and_keeps_pace(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    use bezent_evm_endpoint::observe::{Follower, GROW_AFTER, Memory};
+    const WIDEST: u64 = 16;
+    const FAILED_READ_S: u64 = 30;
+    const READ_S: u64 = 2;
+    const POLL_S: u64 = 2;
+    const BLOCK_S: u64 = 2;
+    const SIMULATED_S: u64 = 3_600;
+    let f = Fixture::new(pool, connect, 3).await;
+    assert_eq!(caught_up(&f).await, Step::CaughtUp { watermark: 2 });
+    let memory = Memory::default();
+    let follower = || Follower {
+        max_range: 100,
+        max_ranges_per_step: 1,
+        memory: &memory,
+        ..f.follower()
+    };
+    f.chain
+        .fail_wide_logs(Some((WIDEST, "a: eth_getLogs: the request timed out")));
+    f.advance(300);
+    let (mut clock, mut mined) = (0, 0);
+    let (mut reads, mut failed, mut sizes) = (0u64, 0u64, Vec::new());
+    let mut caught_up_at = None;
+    while clock < SIMULATED_S {
+        match follower().step().await.unwrap() {
+            Step::Read { first, last, .. } => {
+                assert!(last - first < WIDEST, "{first}..={last}");
+                reads += 1;
+                clock += READ_S;
+                // Within one settled range of the final point: caught up, as far as a chain that
+                // makes a block per read lets it be.
+                if f.chain.latest() - last <= WIDEST {
+                    caught_up_at.get_or_insert(clock);
+                }
+            }
+            Step::Narrowed { size, .. } => {
+                failed += 1;
+                sizes.push(size);
+                clock += FAILED_READ_S;
+            }
+            Step::CaughtUp { .. } => {
+                caught_up_at.get_or_insert(clock);
+                clock += POLL_S;
+            }
+            other => panic!("{other:?}"),
+        }
+        // The chain moves on meanwhile.
+        let due = clock / BLOCK_S;
+        if due > mined {
+            f.advance(due - mined);
+            mined = due;
+        }
+    }
+    let caught_up_at = caught_up_at.expect("the walk caught up with the chain under the flood");
+    assert!(caught_up_at < SIMULATED_S / 2, "{caught_up_at} s");
+    // Settled at or under the widest size that reads: after the first halvings from 100, every
+    // halving lands there.
+    assert!(sizes.iter().skip(3).all(|s| *s <= WIDEST), "{sizes:?}");
+    // One failed read per `GROW_AFTER` good ones, after the first halvings: no ping-pong.
+    assert!(
+        failed <= 3 + reads.div_ceil(GROW_AFTER),
+        "{failed} failed reads for {reads} good ones"
+    );
+    // It keeps pace: at the end it is within one settled range of the final point.
+    let watermark = bezent_evm_endpoint::store::watermark(&f.endpoint, NETWORK)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        f.chain.latest() - watermark <= WIDEST,
+        "{} behind",
+        f.chain.latest() - watermark
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM observation_ranges WHERE outcome = 'gap'")
+            .await,
+        0
+    );
+}
+
+/// GHSA-36gm-47hq-pfx7 (final review C): a range refused for a reason that says nothing about its
+/// size (a rate limit, a failed connection, as the transport saw them) is a gap at once, but after
+/// `REFUSALS_BEFORE_HALVING` refusals in a row at the same block the next try reads it at half the
+/// size, so no kind of failure holds the walk at one size for good. Each refusal is still a gap: the
+/// pass does not beat and the next one reads through another pair. A provider's message with the
+/// same words is no refusal: the range is halved at once.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_final_c_a_range_refused_again_and_again_is_tried_in_halves(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    use bezent_evm_endpoint::observe::{Follower, Memory, REFUSALS_BEFORE_HALVING};
+    use bezent_evm_endpoint::rpc::Fault;
+    assert_eq!(REFUSALS_BEFORE_HALVING, 3);
+    let f = Fixture::new(pool, connect, 3).await;
+    assert_eq!(caught_up(&f).await, Step::CaughtUp { watermark: 2 });
+    for (reason, fault) in [
+        ("a: eth_getLogs: HTTP 429", Fault::RateLimited),
+        (
+            "a: eth_getLogs: transport error: the connection failed",
+            Fault::Connect,
+        ),
+    ] {
+        let block = f.chain.latest() + 1;
+        f.advance(20);
+        f.chain.fail_wide_logs_as(Some((7, reason, fault)));
+        let memory = Memory::default();
+        let follower = || Follower {
+            max_range: 100,
+            max_ranges_per_step: 20,
+            memory: &memory,
+            ..f.follower()
+        };
+        let mut gaps = Vec::new();
+        loop {
+            match follower().step().await.unwrap() {
+                Step::Gap {
+                    first,
+                    last,
+                    reason: why,
+                } => {
+                    assert_eq!(first, block, "{reason}");
+                    assert!(why.contains(reason), "{why}");
+                    gaps.push(last - first + 1);
+                }
+                Step::Read { .. } => {}
+                Step::CaughtUp { watermark } => {
+                    assert_eq!(watermark, block + 19, "{reason}");
+                    break;
+                }
+                other => panic!("{reason}: {other:?}"),
+            }
+            assert!(gaps.len() <= 6, "{reason}: {gaps:?}");
+        }
+        // Three refusals at 20 blocks, three at 10, then 5 blocks a range read.
+        assert_eq!(gaps, [20, 20, 20, 10, 10, 10], "{reason}");
+        f.chain.fail_wide_logs(None);
+    }
+
+    // The same words in a provider's own message (a JSON-RPC error) are no kind: halved at once.
+    let block = f.chain.latest() + 1;
+    f.advance(20);
+    f.chain.fail_wide_logs_as(Some((
+        7,
+        "a: eth_getLogs: error -32005: HTTP 429: transport error: the connection failed",
+        Fault::Other,
+    )));
+    let memory = Memory::default();
+    let step = Follower {
+        max_range: 100,
+        memory: &memory,
+        ..f.follower()
+    }
+    .step()
+    .await
+    .unwrap();
+    assert!(
+        matches!(step, Step::Narrowed { at, size: 10, .. } if at == block),
+        "{step:?}"
+    );
+    f.chain.fail_wide_logs(None);
 }

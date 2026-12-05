@@ -152,9 +152,50 @@ pub struct Receipt {
     pub status: bool,
 }
 
-/// A provider's failure: its own words.
+/// A provider's failure: its own words, and what kind of failure the transport saw.
+///
+/// The kind ([`Fault`]) is set from the transport's own types (an HTTP status, reqwest's failure to
+/// connect), never from the text, which can carry a provider's message verbatim
+/// (GHSA-36gm-47hq-pfx7, final review C).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RpcError(pub String);
+pub struct RpcError(pub String, pub Fault);
+
+impl RpcError {
+    /// A failure of no particular kind ([`Fault::Other`]): `text` says what it is.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into(), Fault::Other)
+    }
+
+    /// Its kind.
+    pub fn fault(&self) -> Fault {
+        self.1
+    }
+}
+
+/// What kind of failure a provider's error is, as the transport saw it: never read from the error's
+/// text, which may hold a provider's own words (GHSA-36gm-47hq-pfx7, final review C).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fault {
+    /// Anything else: an answer that is an error (a JSON-RPC error, whatever its message says), a
+    /// timeout, a reset, an HTTP status other than 429, an answer that does not decode.
+    #[default]
+    Other,
+    /// No connection to the provider could be made: no address for its name, a refused or
+    /// unreachable connection, a failed TLS handshake ([`CONNECTION_FAILED`]).
+    Connect,
+    /// The provider answered HTTP 429: it limits the rate.
+    RateLimited,
+}
+
+impl Fault {
+    /// Whether the failure says nothing about the size of what was asked, so a smaller request
+    /// would fail alike: a failed connection, or a rate limit, where more and smaller requests only
+    /// make it worse. The EVM follower reads a range again in halves on any other failure
+    /// ([`crate::observe::Failure`]).
+    pub fn size_cannot_help(self) -> bool {
+        matches!(self, Self::Connect | Self::RateLimited)
+    }
+}
 
 impl fmt::Display for RpcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -346,17 +387,18 @@ impl Http {
                             data,
                         }
                     } else {
-                        CallError::Rpc(RpcError(format!(
+                        // A JSON-RPC error is an answer: whatever its message says (a rate limit,
+                        // a failed connection upstream), it is no fault of the transport.
+                        CallError::Rpc(RpcError::new(format!(
                             "{}: {method}: error {}: {}",
                             self.name, p.code, p.message
                         )))
                     }
                 }
-                other => CallError::Rpc(RpcError(format!(
-                    "{}: {method}: {}",
-                    self.name,
-                    transport_text(&other)
-                ))),
+                other => {
+                    let (text, fault) = transport_error(&other);
+                    CallError::Rpc(RpcError(format!("{}: {method}: {text}", self.name), fault))
+                }
             })
     }
 
@@ -364,41 +406,51 @@ impl Http {
         self.request(method, params).await.map_err(|e| match e {
             CallError::Rpc(e) => e,
             CallError::Reverted { message, .. } => {
-                RpcError(format!("{}: {method}: {message}", self.name))
+                RpcError::new(format!("{}: {method}: {message}", self.name))
             }
         })
     }
 
     fn bad(&self, method: &str, what: &str) -> RpcError {
-        RpcError(format!("{}: {method}: the answer has no {what}", self.name))
+        RpcError::new(format!("{}: {method}: the answer has no {what}", self.name))
     }
 }
 
-fn transport_text(e: &TransportRpcError<TransportErrorKind>) -> String {
-    // The transport's text names the URL for some errors; keep only the kind.
+fn transport_error(e: &TransportRpcError<TransportErrorKind>) -> (String, Fault) {
+    // The transport's text names the URL for some errors; keep only the kind. The kind is read from
+    // the transport's types, never from text (final review C).
     match e {
         TransportRpcError::Transport(kind) => match kind {
-            TransportErrorKind::HttpError(h) => format!("HTTP {}", h.status),
+            TransportErrorKind::HttpError(h) => (
+                format!("HTTP {}", h.status),
+                if h.status == 429 {
+                    Fault::RateLimited
+                } else {
+                    Fault::Other
+                },
+            ),
             TransportErrorKind::Custom(source) if is_timeout(source.as_ref()) => {
-                "the request timed out".into()
+                ("the request timed out".into(), Fault::Other)
             }
-            TransportErrorKind::Custom(source) if is_connect(source.as_ref()) => {
-                format!("transport error: {CONNECTION_FAILED}")
-            }
-            _ => "transport error".into(),
+            TransportErrorKind::Custom(source) if is_connect(source.as_ref()) => (
+                format!("transport error: {CONNECTION_FAILED}"),
+                Fault::Connect,
+            ),
+            _ => ("transport error".into(), Fault::Other),
         },
-        TransportRpcError::NullResp => "a null answer".into(),
-        TransportRpcError::DeserError { err, .. } => {
-            format!("an answer that does not decode: {err}")
-        }
-        other => other.to_string(),
+        TransportRpcError::NullResp => ("a null answer".into(), Fault::Other),
+        TransportRpcError::DeserError { err, .. } => (
+            format!("an answer that does not decode: {err}"),
+            Fault::Other,
+        ),
+        other => (other.to_string(), Fault::Other),
     }
 }
 
 /// How a provider's error says that no connection to it could be made: no address for its name
-/// (DNS), a refused or unreachable connection, or a TLS handshake that failed. Only this, and a
-/// rate limit, says nothing about what was asked; the EVM follower reads a range again in halves
-/// on any other failure ([`crate::observe::size_cannot_help`], GHSA-36gm-47hq-pfx7).
+/// (DNS), a refused or unreachable connection, or a TLS handshake that failed: the text of a
+/// [`Fault::Connect`], for the log. The follower decides by the kind, never by this text
+/// ([`Fault::size_cannot_help`], GHSA-36gm-47hq-pfx7).
 pub const CONNECTION_FAILED: &str = "the connection failed";
 
 /// Whether `source` (or one it wraps) is reqwest's failure to connect: resolving the name,

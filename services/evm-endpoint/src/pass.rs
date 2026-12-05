@@ -5,13 +5,18 @@
 //! 1. the follower's steps, from the watermark to the final point (or a gap);
 //! 2. the payouts: orders prepared, intents signed and sent, sent transactions sent again;
 //! 3. the proofs ([`crate::proof::Prover::step`]);
-//! 4. **then** the other tokens' stream ([`Follower::step_other`]), under a wall-clock budget.
+//! 4. **then** the other tokens' stream ([`Follower::step_other`]), under a wall-clock budget, and
+//!    only in a pass whose walk reached the final point.
 //!
 //! The other tokens' stream reads logs anyone can multiply, so its cost is an attacker's to choose
 //! (GHSA-36gm-47hq-pfx7, review finding 3). It runs last, so payouts and proofs always run first in
 //! every pass; it starts no read after its budget, and a read it started ends within its read
-//! limit, so it adds at most the two to a pass (final review M1). A pass at the final point beats
-//! the health check before it, so the stream's time never counts against the payouts' and proofs'.
+//! limit, so it adds at most the two to a pass (final review M1). It runs only in a pass at the final
+//! point, which beats the health check right before it, so the stream's time never counts against
+//! the payouts' and proofs', and a pass whose pair failed (a gap, no final point) never adds it to
+//! the time without a beat: its reads would go through the same failing pair, and the next pass's
+//! pair makes them (final review A). With the largest budget (50 s) and the read limit (65 s) the
+//! stream ends within the health allowance (120 s) after that beat.
 //!
 //! The follower's walk ends a step each time it halves a range that failed ([`Step::Narrowed`]);
 //! that step beats too, since the walk is moving: a range is read or is one block within
@@ -81,9 +86,10 @@ pub async fn run<R: Rpc>(
         // The pass is at the final point with its payouts and proofs done: the other tokens'
         // stream's time is its own (final review M1).
         beat();
+        // GHSA-36gm-47hq-pfx7 (review finding 3): last, and bounded; never after the pair failed,
+        // where no beat comes before it (final review A).
+        follower.step_other(other).await?;
     }
-    // GHSA-36gm-47hq-pfx7 (review finding 3): last, and bounded.
-    follower.step_other(other).await?;
     Ok(Ran {
         caught_up,
         provider_failed,

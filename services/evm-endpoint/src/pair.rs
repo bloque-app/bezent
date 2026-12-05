@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use alloy::primitives::{Address, B256, Bytes, U256};
 
-use crate::rpc::{At, Call, CallError, Header, Log, LogQuery, Receipt, Rpc, RpcError, Tx};
+use crate::rpc::{At, Call, CallError, Fault, Header, Log, LogQuery, Receipt, Rpc, RpcError, Tx};
 
 /// The multiple of the base fee a priority fee is clamped down to when a network declares none
 /// (only a test network may leave it out; `GHSA-36gm-47hq-pfx7`).
@@ -62,8 +62,9 @@ impl FeePolicy {
 /// Why a cross-checked read has no answer. Either way it is unknown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Read {
-    /// A provider failed: its own words.
-    Unavailable(String),
+    /// A provider failed: its own words, and the kind of failure the transport saw
+    /// ([`Fault`], never read from the words).
+    Unavailable(String, Fault),
     /// The providers answered differently (`DEC-12`).
     Disagree(String),
 }
@@ -71,15 +72,22 @@ pub enum Read {
 impl fmt::Display for Read {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable(e) => write!(f, "unavailable: {e}"),
+            Self::Unavailable(e, _) => write!(f, "unavailable: {e}"),
             Self::Disagree(e) => write!(f, "DEC-12: the providers disagree: {e}"),
         }
     }
 }
 
+impl Read {
+    /// A failure of no particular kind ([`Fault::Other`]): `text` says what it is.
+    pub fn unavailable(text: impl Into<String>) -> Self {
+        Self::Unavailable(text.into(), Fault::Other)
+    }
+}
+
 impl From<RpcError> for Read {
     fn from(e: RpcError) -> Self {
-        Self::Unavailable(e.0)
+        Self::Unavailable(e.0, e.1)
     }
 }
 
@@ -241,11 +249,11 @@ impl<R: Rpc> Pair<R> {
             self.b.header(At::Finalized).await?,
         );
         let (Some(fa), Some(fb)) = (fa, fb) else {
-            return Err(Read::Unavailable("no finalized block".into()));
+            return Err(Read::unavailable("no finalized block"));
         };
         let n = fa.number.min(fb.number);
         self.header(n).await?.ok_or_else(|| {
-            Read::Unavailable(format!("block {n}, below both finalized heads, is missing"))
+            Read::unavailable(format!("block {n}, below both finalized heads, is missing"))
         })
     }
 
@@ -333,9 +341,9 @@ impl<R: Rpc> Pair<R> {
             out.push(match p.call(call, At::Number(number)).await {
                 Ok(b) => b,
                 Err(CallError::Reverted { message, .. }) => {
-                    return Err(Read::Unavailable(format!("{}: {message}", p.name())));
+                    return Err(Read::unavailable(format!("{}: {message}", p.name())));
                 }
-                Err(CallError::Rpc(e)) => return Err(Read::Unavailable(e.0)),
+                Err(CallError::Rpc(e)) => return Err(e.into()),
             });
         }
         let b = out.pop().unwrap_or_default();
@@ -385,7 +393,7 @@ impl<R: Rpc> Pair<R> {
         let mut violations = Vec::with_capacity(2);
         for p in [&self.a, &self.b] {
             let Some(at) = p.header(At::Latest).await? else {
-                return Err(Read::Unavailable(format!("{}: no latest block", p.name())));
+                return Err(Read::unavailable(format!("{}: no latest block", p.name())));
             };
             let result = match p.call(call, At::Number(at.number)).await {
                 Ok(out) => {
@@ -396,7 +404,7 @@ impl<R: Rpc> Pair<R> {
                     violations.push(crate::evm::condition_violation(data.as_ref()));
                     Err(crate::evm::revert_reason(&message, data.as_ref()))
                 }
-                Err(CallError::Rpc(e)) => return Err(Read::Unavailable(e.0)),
+                Err(CallError::Rpc(e)) => return Err(e.into()),
             };
             runs.push((p.name().to_owned(), at, result));
         }
@@ -412,7 +420,7 @@ impl<R: Rpc> Pair<R> {
                 Err(CallError::Reverted { message, data }) => {
                     return Ok(Err(crate::evm::revert_reason(&message, data.as_ref())));
                 }
-                Err(CallError::Rpc(e)) => return Err(Read::Unavailable(e.0)),
+                Err(CallError::Rpc(e)) => return Err(e.into()),
             }
         }
         Ok(Ok(best))
@@ -552,7 +560,7 @@ mod tests {
         let (k, pair) = pool.take();
         let first = pair.final_point().await;
         assert_eq!(k, 0);
-        assert!(matches!(first, Err(Read::Unavailable(_))), "{first:?}");
+        assert!(matches!(first, Err(Read::Unavailable(..))), "{first:?}");
         let (k, pair) = pool.take();
         assert_eq!(k, 1);
         assert_eq!(pair.final_point().await.unwrap().number, 9);

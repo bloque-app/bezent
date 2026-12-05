@@ -259,7 +259,8 @@ pub struct Config {
     #[serde(default = "default_ranges_per_step")]
     pub max_ranges_per_step: u64,
     /// The time, in milliseconds, after which the other tokens' stream starts no read in a pass; it
-    /// runs after the payouts and the proofs (GHSA-36gm-47hq-pfx7, review finding 3). A read already
+    /// runs after the payouts and the proofs, only in a pass that reached the final point and beat
+    /// the health check (GHSA-36gm-47hq-pfx7, review finding 3, final review A). A read already
     /// started is not cut by it: it ends, or is cut and recorded as a try at
     /// `observe::OTHER_READ_LIMIT` (65 s, two request timeouts and a margin; final review M1).
     /// Default 20 000, from 1 to 50 000, so the two together stay within the health allowance
