@@ -52,7 +52,7 @@ pub const PRODUCTION_GENESIS: &[[u8; 32]] = &[[
 ]];
 
 /// Whether a declaration of a test network matches its pin: an EVM test network declares exactly its
-/// pinned chain id, and a Substrate one declares no production genesis. A network that is not a test
+/// pinned chain id, and a Substrate one declares a genesis that is not a production one. A network that is not a test
 /// one has nothing to match here. Returns the reason when it does not.
 pub fn confirm_pin(
     network: &str,
@@ -74,10 +74,23 @@ pub fn confirm_pin(
             "test network {network} is a Substrate network and declares no chain id"
         ));
     }
-    if genesis.is_some_and(|g| PRODUCTION_GENESIS.contains(g)) {
-        return Err(format!(
-            "test network {network} declares the genesis of a production network"
-        ));
+    if !EVM_TEST_CHAIN_IDS.iter().any(|(n, _)| *n == network) {
+        // A Substrate test network declares its genesis, which is not a production one: a missing
+        // genesis is refused, as nothing then shows the name is not standing for a production
+        // chain. The harness has no marker of its own; its configurations declare their genesis.
+        match genesis {
+            None => {
+                return Err(format!(
+                    "test network {network} declares no genesis, so it cannot be told from a production network"
+                ));
+            }
+            Some(g) if PRODUCTION_GENESIS.contains(g) => {
+                return Err(format!(
+                    "test network {network} declares the genesis of a production network"
+                ));
+            }
+            Some(_) => {}
+        }
     }
     Ok(())
 }
@@ -108,8 +121,8 @@ pub async fn networks_outside(pool: &PgPool, allowed: &[&str]) -> sqlx::Result<V
 /// The production networks `pool`'s store declares: every network not in [`TEST_NETWORKS`]. A
 /// store is a test store exactly when this is empty.
 ///
-/// A test-named network whose `backend` is not its pinned `evm:<chain id>` counts as production
-/// too, so a row named for a test network but standing for another chain never makes a test store.
+/// A test-named network whose `backend` is not its pinned `evm:<chain id>`, a NULL one included,
+/// counts as production too, so a row named for a test network but standing for another chain never makes a test store.
 pub async fn production_networks(pool: &PgPool) -> sqlx::Result<Vec<String>> {
     let mut found = networks_outside(pool, TEST_NETWORKS).await?;
     let present: bool = sqlx::query_scalar("SELECT to_regclass('networks') IS NOT NULL")
@@ -123,10 +136,13 @@ pub async fn production_networks(pool: &PgPool) -> sqlx::Result<Vec<String>> {
         .fetch_all(pool)
         .await?;
         for (network, backend) in declared {
-            if let (Some(pinned), Some(backend)) = (pinned_backend(&network), backend)
-                && backend != pinned
+            if let Some(pinned) = pinned_backend(&network)
+                && backend.as_deref() != Some(pinned.as_str())
             {
-                found.push(format!("{network} (backend {backend}, pinned {pinned})"));
+                found.push(format!(
+                    "{network} (backend {}, pinned {pinned})",
+                    backend.as_deref().unwrap_or("NULL")
+                ));
             }
         }
     }
@@ -163,7 +179,10 @@ mod tests {
         assert!(confirm_pin("polygon-test", None, None).is_err());
         // A Substrate test network declares no chain id and no production genesis.
         assert!(confirm_pin("kreivo-local", None, Some(&[0x4b; 32])).is_ok());
-        assert!(confirm_pin("kreivo-local", Some(1), None).is_err());
+        assert!(confirm_pin("kreivo-local", Some(1), Some(&[0x4b; 32])).is_err());
+        // ... and it must declare one: no genesis is refused.
+        assert!(confirm_pin("kreivo-local", None, None).is_err());
+        assert!(confirm_pin("kreivo-test", None, None).is_err());
         assert!(confirm_pin("kreivo-test", None, Some(&PRODUCTION_GENESIS[0])).is_err());
         // Production names are not this check's.
         assert!(confirm_pin("polygon", Some(137), None).is_ok());
@@ -173,6 +192,33 @@ mod tests {
     fn every_evm_pin_names_a_test_network() {
         for (n, _) in EVM_TEST_CHAIN_IDS {
             assert!(is_test_network(n), "{n}");
+        }
+    }
+
+    #[sqlx::test(migrator = "crate::MIGRATOR")]
+    async fn req_ky_6_a_test_named_row_off_its_pin_counts_as_production(pool: PgPool) {
+        sqlx::query(
+            "INSERT INTO networks (network, role, address_format, backend) \
+             VALUES ('kreivo-test', 'issuing', 'ss58', NULL), ('polygon-test', 'origin', 'evm', 'evm:80002')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(production_networks(&pool).await.unwrap().is_empty());
+        // Another chain's backend under a test name, and no backend at all.
+        for (backend, shown) in [("'evm:137'", "evm:137"), ("NULL", "NULL")] {
+            sqlx::query(&format!(
+                "UPDATE networks SET backend = {backend} WHERE network = 'polygon-test'"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            let found = production_networks(&pool).await.unwrap();
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].contains(shown) && found[0].starts_with("polygon-test"),
+                "{found:?}"
+            );
         }
     }
 }

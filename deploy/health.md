@@ -115,3 +115,18 @@ Pass the path your task actually mounts; the ones above are the images' defaults
 `timeout` 5, `retries` 3.
 
 `startPeriod` is bounded by ECS at 300 s. See "The first start of the kreivo-endpoint" for what it has to cover there.
+
+## The request listener's idle timeout
+
+The ingress's request listener (`listen`) closes a connection that has been idle between requests for
+`idle_timeout_ms`, 650 s by default. When a load balancer sits in front of it, this value **must stay above
+the load balancer's idle timeout** (the public ALB's is planned at 600 s). If the server closes first, the
+balancer reuses a connection the server has already shut and answers sporadic 502s. Whoever raises the
+balancer's idle timeout must raise `idle_timeout_ms` with it, keeping the margin.
+
+## What `max_in_flight` counts
+
+`max_in_flight` bounds the requests the request listener runs at once, 256 by default. Every `Requester`
+route takes a permit, not only the four intake routes: query, webhook-registration and delivery reads
+spend one while they run, so cheap reads can cause `ERR-Overloaded` for deposits when they are numerous.
+Size it for all routes together.

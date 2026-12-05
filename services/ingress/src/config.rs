@@ -48,7 +48,9 @@ pub struct Config {
     #[serde(default = "default_acquire_timeout_ms")]
     pub acquire_timeout_ms: u64,
     /// The largest number of requests taken in at once; one more is refused with `ERR-Overloaded`
-    /// (`REQ-LM-4`).
+    /// (`REQ-LM-4`). Every `Requester` route spends one permit while it runs, not only the four
+    /// intake routes: query, webhook-registration and delivery reads count too, so a burst of
+    /// cheap reads can use up permits a deposit would need. Size it for all of them together.
     #[serde(default = "default_max_in_flight")]
     pub max_in_flight: usize,
     /// The largest number of log positions one read of the sequenced log covers (`REQ-ST-4`).
@@ -64,7 +66,10 @@ pub struct Config {
     #[serde(default = "default_header_read_timeout_ms")]
     pub header_read_timeout_ms: u64,
     /// The longest a connection may stay idle between requests, its answers written, in
-    /// milliseconds: 120 s by default; then it is closed (issue #166).
+    /// milliseconds: 650 s by default; then it is closed (issue #166). It must stay above the idle
+    /// timeout of the load balancer in front of this listener (600 s planned for the ALB): a
+    /// server that closes first leaves the balancer reusing a connection that is gone, and the
+    /// requester sees sporadic 502s (`deploy/health.md`, "The request listener's idle timeout").
     #[serde(default = "default_idle_timeout_ms")]
     pub idle_timeout_ms: u64,
     /// The longest one exchange may hold a connection, from a request's first byte to its answer's
@@ -365,7 +370,7 @@ fn default_header_read_timeout_ms() -> u64 {
     30_000
 }
 fn default_idle_timeout_ms() -> u64 {
-    120_000
+    650_000
 }
 fn default_connection_timeout_ms() -> u64 {
     120_000
@@ -563,7 +568,7 @@ mod tests {
                 config.connection_timeout_ms,
                 config.max_http_connections
             ),
-            (60_000, 30_000, 120_000, 120_000, 1024)
+            (60_000, 30_000, 650_000, 120_000, 1024)
         );
         assert!(config.request_timeout_ms > config.statement_timeout_ms);
         assert!(config.max_http_connections > config.max_in_flight);
