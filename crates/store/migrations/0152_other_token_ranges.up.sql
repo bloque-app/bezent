@@ -12,12 +12,14 @@
 -- `observation_ranges`, so that neither a failed read nor the watermark of this stream ever holds the
 -- network's watermark, an arrival of an admitted token, or a proof.
 --
--- A range is `read` (its observations are recorded with it), a `gap` (one try at a block a provider
--- could not answer, even alone) or `abandoned` (the gap's tries are spent). The stream moves past a
--- gap. Each later try at it is one more `gap` row with the same blocks, so its tries and its last
--- try are counted, not updated; a try that reads writes a `read` row with exactly the gap's blocks,
--- which fills it. After the endpoint's declared number of tries it writes one `abandoned` row and
--- one `evm_read_anomalies` row, which `ops_observables()` counts, and never tries it again.
+-- A range is `read` (its observations are recorded with it), a `gap` (one try at blocks a provider
+-- could not answer), `split` (a gap of more than one block that failed again, ended and replaced by
+-- a `gap` for each half) or `abandoned` (the gap's tries are spent). The stream moves past a gap.
+-- Each later try at it is one more `gap` row with the same blocks, so its tries and its last try are
+-- counted, not updated; a try that reads writes a `read` row with exactly the gap's blocks, which
+-- fills it. After the endpoint's declared number of tries it writes one `abandoned` row and one
+-- `evm_read_anomalies` row, which `ops_observables()` counts, and never tries it again. A gap ends
+-- at its first `read`, `split` or `abandoned` row of exactly its blocks, looked up by equality.
 --
 -- Also here, for the same advisory:
 --   * `other_token_ranges` is seeded with one `read` range per EVM origin network, up to its
@@ -38,11 +40,11 @@ CREATE TABLE other_token_ranges (
     network            TEXT NOT NULL CHECK (network <> ''),
     first_block        BIGINT NOT NULL CHECK (first_block >= 0),
     last_block         BIGINT NOT NULL,
-    outcome            TEXT NOT NULL CHECK (outcome IN ('read', 'gap', 'abandoned')),
+    outcome            TEXT NOT NULL CHECK (outcome IN ('read', 'gap', 'split', 'abandoned')),
     -- The final point the range was read under, or failed at (REQ-OB-5).
     final_block_number BIGINT NOT NULL,
     final_block_hash   BYTEA NOT NULL CHECK (length(final_block_hash) > 0),
-    -- Why a gap is one, or was given up: the provider's own words (REQ-NX-3).
+    -- Why a gap is one, was split, or was given up: the provider's own words (REQ-NX-3).
     reason             TEXT,
     recorded_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK (last_block >= first_block),
@@ -52,20 +54,20 @@ CREATE TABLE other_token_ranges (
 
 -- How far the stream has gone (max(last_block) of a network).
 CREATE INDEX other_token_ranges_frontier ON other_token_ranges (network, last_block);
--- A gap is filled by a read of exactly its blocks, and given up by an abandoned row of them: both
+-- A gap is filled by a read of exactly its blocks, and ended by a split or abandoned row of them: all
 -- looked up by equality, so the cost of a retry does not grow with the ranges read.
-CREATE INDEX other_token_ranges_read_exact ON other_token_ranges (network, first_block, last_block)
-    WHERE outcome = 'read';
-CREATE INDEX other_token_ranges_abandoned ON other_token_ranges (network, first_block, last_block)
-    WHERE outcome = 'abandoned';
+CREATE INDEX other_token_ranges_ends ON other_token_ranges (network, first_block, last_block)
+    WHERE outcome IN ('read', 'abandoned', 'split');
+-- The endpoint's search for a gap to try again walks the distinct gaps in order of blocks through
+-- this index, one probe each, and stops after a bounded number (final review L3).
 CREATE INDEX other_token_ranges_gap_tries
     ON other_token_ranges (network, first_block, last_block, recorded_at)
     WHERE outcome = 'gap';
 
 COMMENT ON TABLE other_token_ranges IS
     'REQ-OB-3, REQ-IN-6: the block ranges in which the EVM endpoint read, failed to read (one row '
-    'per try), or gave up reading the `Transfer`s into the vault of tokens it does not admit. '
-    'Never part of the watermark. Append-only.';
+    'per try), split in halves, or gave up reading the `Transfer`s into the vault of tokens it does '
+    'not admit. Never part of the watermark. Append-only.';
 
 -- The endpoint before this migration read every token's transfers to the vault, and the emitter's
 -- references, up to its watermark (0018): that history is read. One range per EVM origin network,
@@ -82,8 +84,8 @@ CROSS JOIN LATERAL (SELECT o.final_block_number, o.final_block_hash FROM observa
                       AND o.last_block = w.watermark
                     ORDER BY o.id DESC LIMIT 1) r;
 
--- One row per gap (its blocks): how often it was tried, when last, why, and whether it is filled
--- or given up.
+-- One row per gap (its blocks): how often it was tried, when last, why, and whether it is filled,
+-- given up, or split in halves (each half a gap of its own).
 CREATE VIEW other_token_gaps AS
     SELECT g.network, g.first_block, g.last_block,
            count(*) AS tries,
@@ -95,7 +97,10 @@ CREATE VIEW other_token_gaps AS
                      AND r.first_block = g.first_block AND r.last_block = g.last_block) AS filled,
            EXISTS (SELECT 1 FROM other_token_ranges r
                    WHERE r.network = g.network AND r.outcome = 'abandoned'
-                     AND r.first_block = g.first_block AND r.last_block = g.last_block) AS abandoned
+                     AND r.first_block = g.first_block AND r.last_block = g.last_block) AS abandoned,
+           EXISTS (SELECT 1 FROM other_token_ranges r
+                   WHERE r.network = g.network AND r.outcome = 'split'
+                     AND r.first_block = g.first_block AND r.last_block = g.last_block) AS split
     FROM other_token_ranges g
     WHERE g.outcome = 'gap'
     GROUP BY g.network, g.first_block, g.last_block;
@@ -359,10 +364,23 @@ SELECT 'evm_read_anomalies_last_hour', NULL, n.network, NULL,
         WHERE a.network = n.network AND a.recorded_at > now() - interval '1 hour')::numeric
 FROM networks n WHERE n.role = 'origin' AND n.address_format = 'evm'
 UNION ALL
--- 0152: the other tokens' stream's gaps still being tried (neither filled nor given up).
+-- 0152: the other tokens' stream's gaps still being tried (neither filled, given up nor split).
 SELECT 'other_token_open_gaps', NULL, n.network, NULL,
        (SELECT count(*) FROM other_token_gaps g
-        WHERE g.network = n.network AND NOT g.filled AND NOT g.abandoned)::numeric
+        WHERE g.network = n.network AND NOT g.filled AND NOT g.abandoned AND NOT g.split)::numeric
+FROM networks n WHERE n.role = 'origin' AND n.address_format = 'evm'
+UNION ALL
+-- 0152 (final review M1): how many blocks the other tokens' stream is behind the watermark (the
+-- watermark less the last block of its last range, read, a gap or given up; before its first
+-- range, less the block before the first one the watermark read). NULL when the network has no
+-- watermark. A stream that has stopped grows it by every final block.
+SELECT 'other_token_lag_blocks', NULL, n.network, NULL,
+       (SELECT greatest(0, w.watermark - coalesce(
+                   (SELECT max(o.last_block) FROM other_token_ranges o
+                    WHERE o.network = n.network),
+                   (SELECT min(r.first_block) - 1 FROM observation_ranges r
+                    WHERE r.network = n.network AND r.outcome = 'read')))
+        FROM observation_watermarks w WHERE w.network = n.network)::numeric
 FROM networks n WHERE n.role = 'origin' AND n.address_format = 'evm'
 $$;
 
@@ -371,8 +389,9 @@ COMMENT ON FUNCTION ops_observables() IS
     'Counts, ages, outcomes, reserve amounts and fee positions only; no row of any table. A fee '
     'position is the delivery account''s native balance (0110); fee_short_transfers stays as the '
     'transfers it already held. pauses_in_force counts pauses only, holds_in_force and '
-    'hold_age_seconds the reserve check''s holds (0142); evm_read_anomalies_last_hour and '
-    'other_token_open_gaps the EVM endpoint''s read anomalies and open other-token gaps (0152). '
+    'hold_age_seconds the reserve check''s holds (0142); evm_read_anomalies_last_hour, '
+    'other_token_open_gaps and other_token_lag_blocks the EVM endpoint''s read anomalies, open '
+    'other-token gaps and how far its other-token stream is behind its watermark (0152). '
     'NULL value = not known.';
 
 REVOKE ALL ON other_token_ranges, other_token_gaps, admitted_token_history, evm_read_anomalies
