@@ -406,13 +406,18 @@ pub const MATRIX: &[(&str, &str, &[&str])] = &[
 ];
 
 /// What the EVM endpoint reads: the endpoints' common tables, its login-to-network mapping
-/// (migration 0056) and its ranges of tokens it does not admit (migration 0152).
+/// (migration 0056), its ranges of tokens it does not admit, the history of admitted tokens and
+/// its read anomalies (migration 0152).
 const EVM_ENDPOINT_SELECT: &[&str] = &[
+    // Migration 0152: every token ever admitted on its network (S1 for a removed token).
+    "admitted_token_history",
     "admitted_tokens",
     "assets",
     "endpoint_scopes",
     "event_log",
     "evm_endpoint_networks",
+    // Migration 0152: its own read anomalies.
+    "evm_read_anomalies",
     "fee_position_readings",
     "final_heads",
     "intents",
@@ -434,10 +439,11 @@ const EVM_ENDPOINT_SELECT: &[&str] = &[
 ];
 
 /// What the EVM endpoint appends: the endpoints' common records, the delivery account's fee
-/// position (migration 0110; the Kreivo endpoint's own is `KREIVO_ENDPOINT_INSERT`, migration 0130)
-/// and the ranges of tokens it does not admit (migration 0152).
+/// position (migration 0110; the Kreivo endpoint's own is `KREIVO_ENDPOINT_INSERT`, migration 0130),
+/// the ranges of tokens it does not admit and its read anomalies (migration 0152).
 const EVM_ENDPOINT_INSERT: &[&str] = &[
     "event_log",
+    "evm_read_anomalies",
     "fee_position_readings",
     "final_heads",
     "non_execution_proofs",
