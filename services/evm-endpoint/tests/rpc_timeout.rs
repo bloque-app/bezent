@@ -58,6 +58,39 @@ async fn a_refused_connection_is_not_called_a_timeout() {
     assert!(error.to_string().contains("transport error"), "{error}");
     assert!(!error.to_string().contains("timed out"), "{error}");
     assert!(!error.to_string().contains("127.0.0.1"), "{error}");
+    // GHSA-36gm-47hq-pfx7: a failed connection is told from every other failure, because only it
+    // (and a rate limit) is never read again in halves by the follower.
+    assert!(
+        error
+            .to_string()
+            .contains(bezent_evm_endpoint::rpc::CONNECTION_FAILED),
+        "{error}"
+    );
+    assert!(bezent_evm_endpoint::observe::size_cannot_help(
+        &error.to_string()
+    ));
+}
+
+#[test]
+fn an_unresolvable_name_is_a_failed_connection() {
+    // `.invalid` never resolves (RFC 6761): a DNS failure is a failed connection, never halved.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let provider = Http::with_timeout(
+        "nowhere",
+        "http://bezent-provider.invalid",
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let error = runtime
+        .block_on(provider.chain_id())
+        .expect_err("no such host");
+    assert!(
+        error
+            .to_string()
+            .contains(bezent_evm_endpoint::rpc::CONNECTION_FAILED),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("invalid"), "{error}");
 }
 
 #[test]

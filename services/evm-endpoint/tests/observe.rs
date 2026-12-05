@@ -42,13 +42,14 @@ async fn observations(f: &Fixture) -> Vec<Row> {
 }
 
 /// Steps the follower to the final point, the other tokens' stream after each step (the loop runs
-/// it after the payouts and the proofs, GHSA-36gm-47hq-pfx7).
+/// it after the payouts and the proofs, GHSA-36gm-47hq-pfx7). A step that narrowed a range goes on,
+/// as the loop's does.
 async fn caught_up(f: &Fixture) -> Step {
     loop {
         let step = f.follower().step().await.unwrap();
         other(f).await;
         match step {
-            Step::Read { .. } => continue,
+            Step::Read { .. } | Step::Narrowed { .. } => continue,
             other => return other,
         }
     }
@@ -57,7 +58,7 @@ async fn caught_up(f: &Fixture) -> Step {
 /// One pass of the other tokens' stream, with the default budget and tries.
 async fn other(f: &Fixture) {
     f.follower()
-        .step_other(Duration::from_secs(20), 24)
+        .step_other(common::other_bounds(24))
         .await
         .unwrap();
 }
@@ -171,9 +172,9 @@ async fn req_ob_2_a_log_with_another_hash_than_the_final_block_is_a_gap(
     else {
         panic!("not a gap");
     };
-    // A log at another hash is no size limit: the range is a gap at once, not read in halves
-    // (GHSA-36gm-47hq-pfx7, review finding 5).
-    assert_eq!((first, last), (1, block));
+    // A log at another hash is read again in halves, so only its block is the gap and the blocks
+    // before it are read (GHSA-36gm-47hq-pfx7, final review H1).
+    assert_eq!((first, last), (block, block));
     assert!(reason.contains("REQ-OB-2"), "{reason}");
     assert!(observations(&f).await.is_empty());
     // The provider recovers: the gap is filled, the arrival recorded at the final hash.
@@ -198,9 +199,9 @@ async fn ac_d2_3_a_range_that_cannot_be_read_is_a_visible_gap_filled_before_movi
     let Step::Gap { first, last, .. } = caught_up(&f).await else {
         panic!("not a gap");
     };
-    // A timeout is no size limit: the range is a gap at once, not read in halves
-    // (GHSA-36gm-47hq-pfx7, review finding 5).
-    assert_eq!((first, last), (1, 4));
+    // A timeout may be the range's size: it is read again in halves down to one block, which is
+    // the gap (GHSA-36gm-47hq-pfx7, final review H1).
+    assert_eq!((first, last), (1, 1));
     // The gap is visible and open; nothing past it was read.
     let open = f
         .count("SELECT count(*) FROM observation_gaps WHERE NOT filled")
@@ -1046,55 +1047,184 @@ async fn ghsa_36gm_inv_14_a_reference_flood_never_holds_the_watermark_and_payout
     assert_eq!(other_gaps(&f).await, [(n(flooded), n(flooded))]);
 }
 
-/// GHSA-36gm-47hq-pfx7 (review finding 5): a range is read again in halves only when a provider
-/// refuses it for its size (`-32005`, a result cap) or the two answer it differently. A timeout or
-/// a connection error is a gap of the whole range at once, never nine more requests.
+/// GHSA-36gm-47hq-pfx7 (final review H1): only a failed connection (its name, the connection, the
+/// TLS handshake) or a rate limit is never read again in halves; every other failure is, since a
+/// provider that cannot answer a heavy range may say so in any words.
+#[test]
+fn ghsa_36gm_final_h1_only_a_failed_connection_or_a_rate_limit_is_never_halved() {
+    use bezent_evm_endpoint::observe::size_cannot_help;
+    for (text, whole) in [
+        (
+            "a: eth_getLogs: transport error: the connection failed",
+            true,
+        ),
+        ("a: eth_getLogs: HTTP 429", true),
+        ("a: eth_getLogs: the request timed out", false),
+        ("a: eth_getLogs: HTTP 502", false),
+        ("a: eth_getLogs: HTTP 503", false),
+        ("a: eth_getLogs: transport error", false),
+        ("a: eth_getLogs: error -32603: Request timeout", false),
+        (
+            "a: eth_getLogs: error -32000: query exceeds max results 20000",
+            false,
+        ),
+        (
+            "a: eth_getLogs: error -32005: query returned more than 10000 results",
+            false,
+        ),
+        ("a: eth_getLogs: too many requests", false),
+    ] {
+        assert_eq!(size_cannot_help(text), whole, "{text}");
+    }
+}
+
+/// GHSA-36gm-47hq-pfx7 (final review H1): anyone can send the vault zero-value transfers of the
+/// admitted token, which the watermark's own query has to read. A provider that cannot answer a
+/// range of more than 7 such blocks, whether it says so with a timeout, a 5xx or a cap in words no
+/// list knows, never holds the watermark: the walk halves (one step each, which beats the health
+/// check), reads, and reaches the final point with nothing a gap; a range costs at most
+/// `halvings(100)` = 7 failed reads before it reads. Only a failed connection or a rate limit is a
+/// gap of the whole range at once.
 #[sqlx::test(migrator = "bezent_store::MIGRATOR")]
-async fn ghsa_36gm_review_5_only_a_cap_shaped_error_halves_a_timeout_is_a_gap_at_once(
+async fn ghsa_36gm_final_h1_a_range_too_heavy_for_a_provider_never_holds_the_watermark(
     pool: PgPoolOptions,
     connect: PgConnectOptions,
 ) {
-    use bezent_evm_endpoint::observe::cap_shaped;
-    for (text, cap) in [
-        (
-            "a: eth_getLogs: error -32005: query returned more than 10000 results",
-            true,
-        ),
-        (
-            "b: eth_getLogs: error -32602: Log response size exceeded",
-            true,
-        ),
-        ("b: eth_getLogs: response size limit exceeded", true),
-        ("a: eth_getLogs: block range too large", true),
-        ("a: eth_getLogs: too many results", true),
-        ("a: eth_getLogs: HTTP 413", true),
-        ("a: eth_getLogs: the request timed out", false),
-        ("a: eth_getLogs: transport error", false),
-        ("a: eth_getLogs: HTTP 503", false),
-    ] {
-        assert_eq!(cap_shaped(text), cap, "{text}");
+    use bezent_evm_endpoint::observe::{Follower, Memory};
+    let f = Fixture::new(pool, connect, 3).await;
+    let memory = Memory::default();
+    let follower = || Follower {
+        max_range: 100,
+        max_ranges_per_step: 20,
+        memory: &memory,
+        ..f.follower()
+    };
+    let attacker = Address::repeat_byte(0x5a);
+    let mut arrivals = 0;
+    for (n, reason) in [
+        "a: eth_getLogs: the request timed out",
+        "a: eth_getLogs: HTTP 502",
+        "a: eth_getLogs: error -32000: query exceeds max results 20000",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // 150 blocks, each with a zero-value transfer of the admitted token into the vault; an
+        // honest arrival in the last.
+        let mut last = 0;
+        for i in 0..150u64 {
+            last = f.chain.mine().number;
+            transfer_log(
+                &f.chain,
+                last,
+                0,
+                B256::left_padding_from(&(1_000 * (n as u64 + 1) + i).to_be_bytes()),
+                usdc(),
+                attacker,
+                vault(),
+                U256::ZERO,
+            );
+        }
+        transfer_log(
+            &f.chain,
+            last,
+            1,
+            tx(0xa0 + n as u8),
+            usdc(),
+            depositor(),
+            vault(),
+            U256::from(700),
+        );
+        arrivals += 1;
+        f.chain.finalize(last);
+        f.chain.fail_wide_logs(Some((7, reason)));
+        // The most steps in a row that narrowed with nothing read: a range's halvings.
+        let watermark = || bezent_evm_endpoint::store::watermark(&f.endpoint, NETWORK);
+        let (mut narrowed_in_a_row, mut most_in_a_row) = (0, 0);
+        loop {
+            let before = watermark().await.unwrap();
+            match follower().step().await.unwrap() {
+                Step::Narrowed {
+                    size, reason: why, ..
+                } => {
+                    assert!(why.contains(reason), "{why}");
+                    assert!(size >= 1);
+                    if watermark().await.unwrap() == before {
+                        narrowed_in_a_row += 1;
+                        most_in_a_row = most_in_a_row.max(narrowed_in_a_row);
+                    } else {
+                        narrowed_in_a_row = 1;
+                    }
+                }
+                Step::Read { .. } => narrowed_in_a_row = 0,
+                Step::CaughtUp { watermark } => {
+                    assert_eq!(watermark, last, "{reason}");
+                    break;
+                }
+                other => panic!("{reason}: {other:?}"),
+            }
+        }
+        assert!(
+            (1..=7).contains(&most_in_a_row),
+            "{reason}: {most_in_a_row} halvings in a row"
+        );
+        assert_eq!(
+            f.count("SELECT count(*) FROM observation_ranges WHERE outcome = 'gap'")
+                .await,
+            0,
+            "{reason}"
+        );
+        let rows = observations(&f).await;
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.1.as_deref() == Some("Arrival"))
+                .count(),
+            arrivals,
+            "{reason}"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.1.as_deref() == Some("ZeroTransfer"))
+                .count(),
+            150 * arrivals,
+            "{reason}"
+        );
     }
 
-    let f = Fixture::new(pool, connect, 3).await;
-    f.chain.mine();
-    f.chain.mine();
-    f.chain.finalize(4);
-    // A timeout: blocks 1 to 4, one range of the fixture's size, are a gap at once.
-    f.chain
-        .fail_logs(Some("a: eth_getLogs: the request timed out"));
-    let Step::Gap { first, last, .. } = f.follower().step().await.unwrap() else {
-        panic!("not a gap");
-    };
-    assert_eq!((first, last), (1, 4));
-    // A cap-shaped refusal: halved down to one block before it is a gap.
-    f.chain
-        .fail_logs(Some("a: eth_getLogs: error -32005: limit exceeded"));
-    let Step::Gap { first, last, .. } = f.follower().step().await.unwrap() else {
-        panic!("not a gap");
-    };
-    assert_eq!((first, last), (1, 1));
-    f.chain.fail_logs(None);
-    assert_eq!(caught_up(&f).await, Step::CaughtUp { watermark: 4 });
+    // A failed connection, or a rate limit, says nothing of the range: a gap of it at once, never
+    // halved (a new process, at `max_range`).
+    for reason in [
+        "a: eth_getLogs: transport error: the connection failed",
+        "a: eth_getLogs: HTTP 429",
+    ] {
+        let block = f.chain.mine().number;
+        for _ in 0..19 {
+            f.chain.mine();
+        }
+        f.chain.finalize(block + 19);
+        f.chain.fail_wide_logs(Some((7, reason)));
+        let fresh = Memory::default();
+        let step = Follower {
+            max_range: 100,
+            memory: &fresh,
+            ..f.follower()
+        }
+        .step()
+        .await
+        .unwrap();
+        let Step::Gap { first, last, .. } = step else {
+            panic!("{reason}: {step:?}");
+        };
+        assert_eq!((first, last), (block, block + 19), "{reason}");
+        f.chain.fail_wide_logs(None);
+        while let Step::Read { .. } | Step::Narrowed { .. } = follower().step().await.unwrap() {}
+        assert_eq!(
+            bezent_evm_endpoint::store::watermark(&f.endpoint, NETWORK)
+                .await
+                .unwrap(),
+            Some(block + 19)
+        );
+    }
 }
 
 /// GHSA-36gm-47hq-pfx7 (review finding 6): the receipt of a payout is compared between the
@@ -1192,7 +1322,7 @@ async fn ghsa_36gm_review_4_a_gap_is_given_up_after_its_tries_and_counted(
         .await
         .unwrap();
     }
-    while let Step::Read { .. } = f.follower().step().await.unwrap() {}
+    while let Step::Read { .. } | Step::Narrowed { .. } = f.follower().step().await.unwrap() {}
     let metric = |name: &'static str| {
         let admin = f.admin.clone();
         async move {
@@ -1208,7 +1338,7 @@ async fn ghsa_36gm_review_4_a_gap_is_given_up_after_its_tries_and_counted(
     assert_eq!(metric("other_token_open_gaps").await.as_deref(), Some("1"));
     // The third try fails too: three tries, the bound; given up.
     f.follower()
-        .step_other(Duration::from_secs(20), 3)
+        .step_other(common::other_bounds(3))
         .await
         .unwrap();
     let gap: (i64, bool, bool) = sqlx::query_as(
@@ -1234,18 +1364,21 @@ async fn ghsa_36gm_review_4_a_gap_is_given_up_after_its_tries_and_counted(
     assert_eq!(metric("other_token_open_gaps").await.as_deref(), Some("0"));
     // Never tried again, even when its last try is old and the provider would answer now.
     f.chain.max_logs(None);
-    let retry = bezent_evm_endpoint::store::other_gap_to_retry(&f.endpoint, NETWORK)
+    let retry = bezent_evm_endpoint::store::other_gap_to_retry(&f.endpoint, NETWORK, None, 256)
         .await
         .unwrap();
-    assert_eq!(retry, None);
+    assert_eq!(retry, bezent_evm_endpoint::store::GapSearch::NoneAfter);
     assert!(observations(&f).await.is_empty());
 }
 
-/// GHSA-36gm-47hq-pfx7 (review finding 3): one pass prepares the payouts and runs the prover
-/// before the other tokens' stream, and gives that stream no more than its budget: a provider that
-/// never answers its broad query neither delays the payout nor holds the pass.
+/// GHSA-36gm-47hq-pfx7 (review finding 3, final review M1): one pass prepares the payouts and runs
+/// the prover before the other tokens' stream. The stream's budget only stops it starting a read: a
+/// read that hangs runs to its own limit and is then recorded as a failed try of its range, never
+/// dropped, so a stream that cannot read shows in `other_token_open_gaps` and moves on; one that
+/// does not run at all shows in `other_token_lag_blocks`. A gap whose retry hangs is a try too,
+/// and is not due again within the hour.
 #[sqlx::test(migrator = "bezent_store::MIGRATOR")]
-async fn ghsa_36gm_review_3_the_other_stream_runs_after_payouts_and_proofs_within_its_budget(
+async fn ghsa_36gm_final_m1_the_other_streams_budget_never_cuts_a_read_unrecorded(
     pool: PgPoolOptions,
     connect: PgConnectOptions,
 ) {
@@ -1262,26 +1395,51 @@ async fn ghsa_36gm_review_3_the_other_stream_runs_after_payouts_and_proofs_withi
         vault(),
         U256::from(9),
     );
+    let metric = |name: &'static str| {
+        let admin = f.admin.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT value::text FROM ops_observables() WHERE metric = $1 AND network = 'polygon'",
+            )
+            .bind(name)
+            .fetch_one(&admin)
+            .await
+            .unwrap()
+        }
+    };
+    // Before any range is read there is no watermark, and no lag to tell.
+    assert_eq!(metric("other_token_lag_blocks").await, None);
     let order = f
         .order_payout(B256::repeat_byte(0x21), common::beneficiary(), 700)
         .await;
     let bounds = OtherBounds {
-        budget: Duration::from_millis(300),
+        budget: Duration::from_millis(100),
+        read_limit: Duration::from_millis(600),
         max_tries: 24,
     };
-    // The broad query hangs: the pass still prepares the payout, and ends after the budget.
+    // The broad query hangs: the pass still prepares the payout, and the stream's read is cut at
+    // its limit, after the budget, and recorded.
     f.chain.hang_unaddressed_logs(true);
     let (follower, submitter, prover) = (f.follower(), f.submitter(), f.prover());
     let started = Instant::now();
+    let beats = std::sync::atomic::AtomicUsize::new(0);
     let ran = tokio::time::timeout(
         Duration::from_secs(20),
-        pass::run(&follower, &submitter, &prover, bounds, || {}),
+        pass::run(&follower, &submitter, &prover, bounds, || {
+            beats.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }),
     )
     .await
-    .expect("the pass ended within its budget")
+    .expect("the pass ended within its budget and one read's limit")
     .unwrap();
     assert!(ran.caught_up && !ran.provider_failed, "{ran:?}");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(550),
+        "the read ran past the budget: {took:?}"
+    );
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert!(beats.load(std::sync::atomic::Ordering::Relaxed) >= 1);
     assert_eq!(
         f.count(&format!(
             "SELECT count(*) FROM prepared_transactions p JOIN intents i \
@@ -1291,13 +1449,36 @@ async fn ghsa_36gm_review_3_the_other_stream_runs_after_payouts_and_proofs_withi
         1,
         "the payout was prepared"
     );
-    assert_eq!(
-        f.count("SELECT count(*) FROM other_token_ranges").await,
-        0,
-        "the stream used its budget and recorded nothing"
+    let tried: Vec<(i64, i64, String, String)> = sqlx::query_as(
+        "SELECT first_block, last_block, outcome, reason FROM other_token_ranges ORDER BY id",
+    )
+    .fetch_all(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(tried.len(), 1, "{tried:?}");
+    assert_eq!((tried[0].0, tried[0].1, tried[0].2.as_str()), (1, 2, "gap"));
+    assert!(
+        tried[0].3.contains("did not end within 600 ms"),
+        "{tried:?}"
     );
-    // It answers again: the next pass records the other arrival, after the payout's preparation.
+    assert_eq!(metric("other_token_open_gaps").await.as_deref(), Some("1"));
+    assert_eq!(metric("other_token_lag_blocks").await.as_deref(), Some("0"));
+
+    // It answers again: the stream goes on after its gap, after the payout's preparation; the gap
+    // waits for its hour.
     f.chain.hang_unaddressed_logs(false);
+    let later = f.chain.mine().number;
+    transfer_log(
+        &f.chain,
+        later,
+        0,
+        tx(2),
+        other_token,
+        depositor(),
+        vault(),
+        U256::from(11),
+    );
+    f.chain.finalize(later);
     let order2 = f
         .order_payout(B256::repeat_byte(0x22), common::beneficiary(), 800)
         .await;
@@ -1305,7 +1486,7 @@ async fn ghsa_36gm_review_3_the_other_stream_runs_after_payouts_and_proofs_withi
         .await
         .unwrap();
     let after: bool = sqlx::query_scalar(
-        "SELECT (SELECT min(recorded_at) FROM other_token_ranges) > \
+        "SELECT (SELECT max(recorded_at) FROM other_token_ranges) > \
                 (SELECT p.recorded_at FROM prepared_transactions p WHERE p.order_intent_id = $1)",
     )
     .bind(order2)
@@ -1314,6 +1495,215 @@ async fn ghsa_36gm_review_3_the_other_stream_runs_after_payouts_and_proofs_withi
     .unwrap();
     assert!(after, "the other tokens' stream ran after the payout");
     let rows = observations(&f).await;
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].1.as_deref(), Some("OtherArrival"));
+    let others: Vec<_> = rows
+        .iter()
+        .filter(|r| r.1.as_deref() == Some("OtherArrival"))
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(others, [i64::try_from(later).unwrap()], "{rows:?}");
+
+    // A stream that does not run lags: the watermark moves on without it.
+    for _ in 0..5 {
+        f.chain.mine();
+    }
+    f.chain.finalize(later + 5);
+    while let Step::Read { .. } = f.follower().step().await.unwrap() {}
+    assert_eq!(metric("other_token_lag_blocks").await.as_deref(), Some("5"));
+
+    // A gap whose retry hangs is one more try, recorded, and the pass ends.
+    let head = f.chain.header_at(2);
+    sqlx::query(
+        "INSERT INTO other_token_ranges (network, first_block, last_block, outcome, \
+           final_block_number, final_block_hash, reason, recorded_at) \
+         VALUES ('polygon', 2, 2, 'gap', 2, $1, 'HTTP 503', now() - interval '2 hours')",
+    )
+    .bind(head.hash.as_slice())
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    f.chain.hang_unaddressed_logs(true);
+    tokio::time::timeout(Duration::from_secs(20), follower.step_other(bounds))
+        .await
+        .expect("a hanging retry ends at its limit")
+        .unwrap();
+    let tries: i64 = sqlx::query_scalar(
+        "SELECT tries FROM other_token_gaps WHERE network = 'polygon' AND first_block = 2",
+    )
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(tries, 2, "the hanging retry is a try");
+    f.chain.hang_unaddressed_logs(false);
+    assert_eq!(
+        bezent_evm_endpoint::store::other_gap_to_retry(&f.endpoint, NETWORK, None, 256)
+            .await
+            .unwrap(),
+        bezent_evm_endpoint::store::GapSearch::NoneAfter,
+        "tried now: not due again within the hour"
+    );
+}
+
+/// GHSA-36gm-47hq-pfx7 (final review L2): a gap of more than one block that fails again is split
+/// in two halves, each a gap of its own, so a block that cannot be read hides only itself; a
+/// one-block gap is tried, never split.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_final_l2_a_gap_that_fails_again_is_split_in_halves(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let f = Fixture::new(pool, connect, 3).await;
+    f.chain.mine();
+    f.chain.mine();
+    f.chain.finalize(4);
+    while let Step::Read { .. } = f.follower().step().await.unwrap() {}
+    // Blocks 1 to 4 were a gap of the stream two hours ago; block 3 holds more junk than a
+    // provider answers.
+    let junk = Address::repeat_byte(0x5a);
+    for i in 0..5 {
+        transfer_log(
+            &f.chain,
+            3,
+            i,
+            tx(3),
+            junk,
+            depositor(),
+            vault(),
+            U256::from(1),
+        );
+    }
+    f.chain.max_logs(Some(3));
+    let head = f.chain.header_at(4);
+    sqlx::query(
+        "INSERT INTO other_token_ranges (network, first_block, last_block, outcome, \
+           final_block_number, final_block_hash, reason, recorded_at) VALUES \
+           ('polygon', 1, 4, 'gap', 4, $1, 'the request timed out', now() - interval '2 hours')",
+    )
+    .bind(head.hash.as_slice())
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    f.follower()
+        .step_other(common::other_bounds(24))
+        .await
+        .unwrap();
+    let gaps: Vec<(i64, i64, i64, bool, bool, bool)> = sqlx::query_as(
+        "SELECT first_block, last_block, tries, filled, abandoned, split FROM other_token_gaps \
+         WHERE network = 'polygon' ORDER BY first_block, last_block",
+    )
+    .fetch_all(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        gaps,
+        [
+            (1, 2, 1, false, false, false),
+            (1, 4, 1, false, false, true),
+            (3, 4, 1, false, false, false),
+        ]
+    );
+    let metric: Option<String> = sqlx::query_scalar(
+        "SELECT value::text FROM ops_observables() \
+         WHERE metric = 'other_token_open_gaps' AND network = 'polygon'",
+    )
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        metric.as_deref(),
+        Some("2"),
+        "the halves are open, the whole is not"
+    );
+    // Neither half is due before its hour.
+    assert_eq!(
+        bezent_evm_endpoint::store::other_gap_to_retry(&f.endpoint, NETWORK, None, 256)
+            .await
+            .unwrap(),
+        bezent_evm_endpoint::store::GapSearch::NoneAfter
+    );
+
+    // A one-block gap that fails again is a try, not a split.
+    let h3 = f.chain.header_at(3);
+    sqlx::query(
+        "INSERT INTO other_token_ranges (network, first_block, last_block, outcome, \
+           final_block_number, final_block_hash, reason, recorded_at) VALUES \
+           ('polygon', 3, 3, 'gap', 4, $1, 'query returned more than 3 results', \
+            now() - interval '2 hours')",
+    )
+    .bind(h3.hash.as_slice())
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    f.follower()
+        .step_other(common::other_bounds(24))
+        .await
+        .unwrap();
+    let one: (i64, bool) = sqlx::query_as(
+        "SELECT tries, split FROM other_token_gaps WHERE network = 'polygon' \
+         AND first_block = 3 AND last_block = 3",
+    )
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(one, (2, false));
+}
+
+/// GHSA-36gm-47hq-pfx7 (final review L3): the search for a gap to retry looks at a bounded number
+/// of gaps, by index, and goes on after the last one it reached; gaps filled, given up or split are
+/// passed by one probe each, and their tries are never counted.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_final_l3_the_gap_search_is_bounded_and_goes_on_where_it_stopped(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    use bezent_evm_endpoint::store::{GapSearch, OtherGap, other_gap_to_retry};
+    let f = Fixture::new(pool, connect, 3).await;
+    let head = f.chain.header_at(2);
+    // Three gaps given up (24 tries each), one filled, one split, then an open one, due.
+    let mut sql = String::new();
+    for b in 10..13 {
+        for _ in 0..24 {
+            sql += &format!(
+                "('polygon', {b}, {b}, 'gap', 20, 'HTTP 503', now() - interval '3 days'),"
+            );
+        }
+        sql += &format!(
+            "('polygon', {b}, {b}, 'abandoned', 20, 'HTTP 503', now() - interval '2 days'),"
+        );
+    }
+    sql += "('polygon', 13, 13, 'gap', 20, 'HTTP 503', now() - interval '2 days'),\
+            ('polygon', 13, 13, 'read', 20, NULL, now() - interval '1 day'),\
+            ('polygon', 14, 15, 'gap', 20, 'HTTP 503', now() - interval '2 days'),\
+            ('polygon', 14, 15, 'split', 20, 'HTTP 503', now() - interval '2 days'),\
+            ('polygon', 16, 16, 'gap', 20, 'HTTP 503', now() - interval '3 hours'),\
+            ('polygon', 16, 16, 'gap', 20, 'HTTP 503', now() - interval '2 hours')";
+    let rows = sql.replace(", 20, ", ", 20, $1, ");
+    sqlx::query(&format!(
+        "INSERT INTO other_token_ranges (network, first_block, last_block, outcome, \
+           final_block_number, final_block_hash, reason, recorded_at) VALUES {rows}"
+    ))
+    .bind(head.hash.as_slice())
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    // Two gaps a search: none in the first two, nor the next two; then the open one.
+    let search = |after, limit| other_gap_to_retry(&f.endpoint, NETWORK, after, limit);
+    assert_eq!(
+        search(None, 2).await.unwrap(),
+        GapSearch::NoneUpTo((11, 11))
+    );
+    assert_eq!(
+        search(Some((11, 11)), 2).await.unwrap(),
+        GapSearch::NoneUpTo((13, 13))
+    );
+    let open = GapSearch::Found(OtherGap {
+        first: 16,
+        last: 16,
+        tries: 2,
+    });
+    assert_eq!(search(Some((13, 13)), 2).await.unwrap(), open);
+    assert_eq!(search(None, 256).await.unwrap(), open);
+    assert_eq!(
+        search(Some((16, 16)), 256).await.unwrap(),
+        GapSearch::NoneAfter
+    );
 }

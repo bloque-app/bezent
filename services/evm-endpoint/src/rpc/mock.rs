@@ -34,6 +34,9 @@ struct State {
     hang_unaddressed_logs: bool,
     /// The most logs one `eth_getLogs` answers; more fail the query, as a provider's cap does.
     max_logs: Option<usize>,
+    /// An `eth_getLogs` over more blocks than this fails with that error: a provider that cannot
+    /// answer a heavy range and says so with a timeout, a 5xx or words of its own.
+    fail_wide_logs: Option<(u64, String)>,
     fail_all: Option<String>,
     fail_balance: Option<String>,
     /// The next reads of `eth_call` and `eth_getBalance` that fail, and with what.
@@ -203,6 +206,12 @@ impl MockChain {
     /// `None` lifts the cap.
     pub fn max_logs(&self, cap: Option<usize>) {
         self.state().max_logs = cap;
+    }
+
+    /// Every `eth_getLogs` over more than `blocks` blocks fails with `reason` until cleared (a
+    /// provider that cannot answer a heavy range, GHSA-36gm-47hq-pfx7 final review H1).
+    pub fn fail_wide_logs(&self, wide: Option<(u64, &str)>) {
+        self.state().fail_wide_logs = wide.map(|(blocks, reason)| (blocks, reason.to_owned()));
     }
 
     /// What `eth_maxPriorityFeePerGas` answers.
@@ -377,6 +386,13 @@ impl Rpc for MockRpc {
         }
         let mut s = self.chain.state();
         if let Some(r) = &s.fail_logs {
+            return Err(RpcError(r.clone()));
+        }
+        if let Some((_, r)) = s
+            .fail_wide_logs
+            .as_ref()
+            .filter(|(blocks, _)| q.to.saturating_sub(q.from) + 1 > *blocks)
+        {
             return Err(RpcError(r.clone()));
         }
         if let Some(by) = s.finalize_on_logs {

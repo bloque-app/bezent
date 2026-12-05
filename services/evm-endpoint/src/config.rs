@@ -62,7 +62,7 @@
 //! # `TEST_CHAIN_IDS`); the endpoint refuses to start without them.
 //! min_priority_fee_per_gas = "25000000000"   # the network's tip floor (Polygon PoS: 25 gwei)
 //! priority_fee_base_multiple = 4             # the tip is at most this many times the base fee
-//! priority_fee_tolerance = "25000000000"     # two providers' tips further apart are unknown
+//! priority_fee_tolerance = "100000000000"    # two providers' tips further apart are unknown
 //!
 //! [signer]
 //! socket = "/run/bezent-signer/signer.sock"
@@ -176,7 +176,9 @@ pub struct GasConfig {
     pub priority_fee_base_multiple: Option<u64>,
     /// How far apart, in wei per gas, the two providers' priority fees may be once clamped before
     /// the fee is unknown and nothing is prepared (a decimal string). Required on a production
-    /// network; no bound on a test network that leaves it out.
+    /// network; no bound on a test network that leaves it out. Polygon PoS: 100 gwei (honest
+    /// providers often differ by more than 25 gwei under load, and every pass they do prepares
+    /// nothing; final review L1).
     #[serde(default)]
     pub priority_fee_tolerance: Option<String>,
 }
@@ -256,9 +258,12 @@ pub struct Config {
     /// walked in as many steps as it takes.
     #[serde(default = "default_ranges_per_step")]
     pub max_ranges_per_step: u64,
-    /// The most wall-clock time, in milliseconds, one pass gives the other tokens' stream, which
-    /// runs after the payouts and the proofs (GHSA-36gm-47hq-pfx7, review finding 3). Default
-    /// 20 000, at least 1.
+    /// The time, in milliseconds, after which the other tokens' stream starts no read in a pass; it
+    /// runs after the payouts and the proofs (GHSA-36gm-47hq-pfx7, review finding 3). A read already
+    /// started is not cut by it: it ends, or is cut and recorded as a try at
+    /// `observe::OTHER_READ_LIMIT` (65 s, two request timeouts and a margin; final review M1).
+    /// Default 20 000, from 1 to 50 000, so the two together stay within the health allowance
+    /// (120 s).
     #[serde(default = "default_other_budget_ms")]
     pub other_budget_ms: u64,
     /// How many failed tries a gap of the other tokens' stream gets, an hour apart, before it is
@@ -324,6 +329,10 @@ fn default_range() -> u64 {
 fn default_ranges_per_step() -> u64 {
     20
 }
+/// The largest `other_budget_ms`: with [`crate::observe::OTHER_READ_LIMIT`] (65 s) it stays within
+/// [`crate::health::PASS_ALLOWANCE`] (120 s).
+pub const MAX_OTHER_BUDGET_MS: u64 = 50_000;
+
 fn default_other_budget_ms() -> u64 {
     20_000
 }
@@ -485,8 +494,11 @@ impl Config {
         if self.max_ranges_per_step == 0 {
             return Err("max_ranges_per_step: at least 1".into());
         }
-        if self.other_budget_ms == 0 {
-            return Err("other_budget_ms: at least 1".into());
+        if !(1..=MAX_OTHER_BUDGET_MS).contains(&self.other_budget_ms) {
+            return Err(format!(
+                "other_budget_ms: from 1 to {MAX_OTHER_BUDGET_MS}, so that with one read's limit it \
+                 stays within the health allowance"
+            ));
         }
         if self.other_gap_max_tries == 0 {
             return Err("other_gap_max_tries: at least 1".into());
@@ -817,7 +829,7 @@ mod tests {
             FeePolicy {
                 min_priority_fee: 25_000_000_000,
                 base_multiple: 4,
-                tolerance: 25_000_000_000,
+                tolerance: 100_000_000_000,
             }
         );
         for key in [
@@ -867,6 +879,21 @@ mod tests {
             let zero = format!("{key} = 0\n{FIXTURE}");
             assert!(Config::parse(&zero).unwrap_err().contains(key));
         }
+        // Final review M1: a budget that, with one read's limit, outlasts the health allowance is
+        // refused; the largest allowed does not.
+        let long = format!("other_budget_ms = 50001\n{FIXTURE}");
+        assert!(
+            Config::parse(&long)
+                .unwrap_err()
+                .contains("other_budget_ms")
+        );
+        let most = format!("other_budget_ms = {MAX_OTHER_BUDGET_MS}\n{FIXTURE}");
+        assert_eq!(Config::parse(&most).unwrap().other_budget_ms, 50_000);
+        assert!(
+            std::time::Duration::from_millis(MAX_OTHER_BUDGET_MS)
+                + crate::observe::OTHER_READ_LIMIT
+                < crate::health::PASS_ALLOWANCE
+        );
     }
 
     #[test]

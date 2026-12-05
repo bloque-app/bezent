@@ -8,11 +8,16 @@
 //! 4. **then** the other tokens' stream ([`Follower::step_other`]), under a wall-clock budget.
 //!
 //! The other tokens' stream reads logs anyone can multiply, so its cost is an attacker's to choose
-//! (GHSA-36gm-47hq-pfx7, review finding 3). It runs last, and for at most its budget, so payouts and
-//! proofs always run first in every pass and a pass is never longer than its budget for it.
+//! (GHSA-36gm-47hq-pfx7, review finding 3). It runs last, so payouts and proofs always run first in
+//! every pass; it starts no read after its budget, and a read it started ends within its read
+//! limit, so it adds at most the two to a pass (final review M1). A pass at the final point beats
+//! the health check before it, so the stream's time never counts against the payouts' and proofs'.
+//!
+//! The follower's walk ends a step each time it halves a range that failed ([`Step::Narrowed`]);
+//! that step beats too, since the walk is moving: a range is read or is one block within
+//! `halvings(max_range)` such steps (final review H1).
 
-use std::time::Duration;
-
+pub use crate::observe::OtherBounds;
 use crate::observe::{Follower, Step};
 use crate::proof::Prover;
 use crate::rpc::Rpc;
@@ -28,15 +33,6 @@ pub struct Ran {
     pub provider_failed: bool,
 }
 
-/// The other tokens' stream's bounds for one pass.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OtherBounds {
-    /// The most wall-clock time it runs.
-    pub budget: Duration,
-    /// How many tries a gap gets before it is given up.
-    pub max_tries: u64,
-}
-
 /// Runs one pass (module documentation). `beat` is called whenever the pass made progress the
 /// health check counts: a range read, and, once at the final point, each order prepared, each
 /// intent signed and the end of the pass (issue #61). Only the store's failure fails the pass.
@@ -50,8 +46,10 @@ pub async fn run<R: Rpc>(
     let mut provider_failed = false;
     let caught_up = loop {
         match follower.step().await? {
-            // A walk that moves is healthy (issue #61): blocks were read and recorded.
-            Step::Read { .. } => beat(),
+            // A walk that moves is healthy (issue #61): blocks were read and recorded, or a range
+            // that failed was halved, which ends in a read or a one-block gap within a bounded
+            // number of steps (GHSA-36gm-47hq-pfx7).
+            Step::Read { .. } | Step::Narrowed { .. } => beat(),
             Step::CaughtUp { .. } => break true,
             other => {
                 tracing::warn!(?other, "the follower stopped");
@@ -79,8 +77,13 @@ pub async fn run<R: Rpc>(
     }
     submitter.resend().await?;
     prover.step().await?;
+    if caught_up {
+        // The pass is at the final point with its payouts and proofs done: the other tokens'
+        // stream's time is its own (final review M1).
+        beat();
+    }
     // GHSA-36gm-47hq-pfx7 (review finding 3): last, and bounded.
-    follower.step_other(other.budget, other.max_tries).await?;
+    follower.step_other(other).await?;
     Ok(Ran {
         caught_up,
         provider_failed,

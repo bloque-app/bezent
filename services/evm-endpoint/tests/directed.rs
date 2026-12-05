@@ -113,7 +113,7 @@ async fn rows(f: &Fixture) -> Vec<Row> {
 async fn caught_up(f: &Fixture) -> Step {
     loop {
         match f.follower().step().await.unwrap() {
-            Step::Read { .. } => continue,
+            Step::Read { .. } | Step::Narrowed { .. } => continue,
             other => return other,
         }
     }

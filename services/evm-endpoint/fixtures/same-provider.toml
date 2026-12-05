@@ -35,7 +35,7 @@ max_gas = 500000
 max_fee_per_gas = "3000000000000"
 min_priority_fee_per_gas = "25000000000"
 priority_fee_base_multiple = 4
-priority_fee_tolerance = "25000000000"
+priority_fee_tolerance = "100000000000"
 
 [signer]
 socket = "/run/bezent-signer/signer.sock"

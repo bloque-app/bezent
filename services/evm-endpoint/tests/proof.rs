@@ -23,9 +23,9 @@ fn reference(n: u8) -> B256 {
 /// The follower to the final point, then the other tokens' stream (which the loop runs after the
 /// proofs; GHSA-36gm-47hq-pfx7).
 async fn follow(f: &Fixture) {
-    while let Step::Read { .. } = f.follower().step().await.unwrap() {}
+    while let Step::Read { .. } | Step::Narrowed { .. } = f.follower().step().await.unwrap() {}
     f.follower()
-        .step_other(std::time::Duration::from_secs(30), 24)
+        .step_other(common::other_bounds(24))
         .await
         .unwrap();
 }

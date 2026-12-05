@@ -194,34 +194,121 @@ pub struct OtherGap {
     pub tries: u64,
 }
 
-/// The lowest open gap of the other tokens' stream (neither filled by a read of exactly its blocks
-/// nor given up) whose last try is an hour old or more. One per call: a pass retries one gap at
-/// most. Filled and given up are looked up by equality on the gap's blocks (migration 0152), so
-/// the cost grows with the gaps' tries, not with the ranges read.
+/// What a search for a gap of the other tokens' stream to try again found ([`other_gap_to_retry`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GapSearch {
+    /// An open gap whose last try is an hour old or more.
+    Found(OtherGap),
+    /// None among the gaps looked at, the most one search looks at; the last of them, its first
+    /// and last block, where the next search goes on.
+    NoneUpTo((u64, u64)),
+    /// None from where the search started to the last gap.
+    NoneAfter,
+}
+
+/// The first open gap of the other tokens' stream after `after` (its first and last block; `None`
+/// from the start), in order of blocks, that is neither filled by a read of exactly its blocks,
+/// given up, nor split (migration 0152), and whose last try is an hour old or more. One per call: a
+/// pass retries one gap at most.
+///
+/// At most `limit` gaps are looked at (final review L3): the search walks the distinct gaps by the
+/// `gap` rows' index, one index probe each, and looks a gap's filled, given-up or split row up by
+/// equality on its blocks, so a call costs at most `limit` probes, however many gaps and tries
+/// were recorded before; it never scans or groups every `gap` row. Its tries are counted only for
+/// the gap it returns.
 pub async fn other_gap_to_retry(
     pool: &PgPool,
     network: &str,
-) -> Result<Option<OtherGap>, sqlx::Error> {
-    let gap: Option<(i64, i64, i64)> = sqlx::query_as(
-        "SELECT g.first_block, g.last_block, count(*) FROM other_token_ranges g \
-         WHERE g.network = $1 AND g.outcome = 'gap' \
-           AND NOT EXISTS (SELECT 1 FROM other_token_ranges r \
-                           WHERE r.network = g.network AND r.outcome IN ('read', 'abandoned') \
-                             AND r.first_block = g.first_block AND r.last_block = g.last_block) \
-         GROUP BY g.first_block, g.last_block \
-         HAVING max(g.recorded_at) <= now() - interval '1 hour' \
-         ORDER BY g.first_block LIMIT 1",
+    after: Option<(u64, u64)>,
+    limit: u64,
+) -> Result<GapSearch, sqlx::Error> {
+    let (first, last) = match after {
+        Some((f, l)) => (i64_of(f)?, i64_of(l)?),
+        None => (-1, -1),
+    };
+    let row: Option<(i64, i64, bool, Option<i64>, i64)> = sqlx::query_as(
+        "WITH RECURSIVE seen (first_block, last_block, n) AS ( \
+             (SELECT g.first_block, g.last_block, 1::bigint FROM other_token_ranges g \
+              WHERE g.network = $1 AND g.outcome = 'gap' \
+                AND (g.first_block, g.last_block) > ($2::bigint, $3::bigint) \
+              ORDER BY g.first_block, g.last_block LIMIT 1) \
+             UNION ALL \
+             SELECT x.first_block, x.last_block, s.n + 1 FROM seen s \
+             CROSS JOIN LATERAL (SELECT g.first_block, g.last_block FROM other_token_ranges g \
+                 WHERE g.network = $1 AND g.outcome = 'gap' \
+                   AND (g.first_block, g.last_block) > (s.first_block, s.last_block) \
+                 ORDER BY g.first_block, g.last_block LIMIT 1) x \
+             WHERE s.n < $4 \
+         ), looked AS ( \
+             SELECT s.first_block, s.last_block, s.n, \
+                    NOT EXISTS (SELECT 1 FROM other_token_ranges c \
+                                WHERE c.network = $1 AND c.outcome IN ('read', 'abandoned', 'split') \
+                                  AND c.first_block = s.first_block AND c.last_block = s.last_block) \
+                    AND (SELECT max(t.recorded_at) FROM other_token_ranges t \
+                         WHERE t.network = $1 AND t.outcome = 'gap' \
+                           AND t.first_block = s.first_block AND t.last_block = s.last_block) \
+                        <= now() - interval '1 hour' AS due \
+             FROM seen s \
+         ) \
+         SELECT l.first_block, l.last_block, l.due, \
+                CASE WHEN l.due THEN (SELECT count(*) FROM other_token_ranges t \
+                     WHERE t.network = $1 AND t.outcome = 'gap' \
+                       AND t.first_block = l.first_block AND t.last_block = l.last_block) END, \
+                l.n \
+         FROM looked l WHERE l.due OR l.n = (SELECT max(n) FROM looked) \
+         ORDER BY l.n LIMIT 1",
     )
     .bind(network)
+    .bind(first)
+    .bind(last)
+    .bind(i64_of(limit.max(1))?)
     .fetch_optional(pool)
     .await?;
-    Ok(gap.and_then(|(f, l, n)| {
-        Some(OtherGap {
-            first: u64::try_from(f).ok()?,
-            last: u64::try_from(l).ok()?,
-            tries: u64::try_from(n).ok()?,
-        })
-    }))
+    let u = |n: i64| u64::try_from(n).map_err(|e| sqlx::Error::Decode(Box::new(e)));
+    Ok(match row {
+        Some((f, l, true, Some(tries), _)) => GapSearch::Found(OtherGap {
+            first: u(f)?,
+            last: u(l)?,
+            tries: u(tries)?,
+        }),
+        Some((f, l, _, _, n)) if u(n)? >= limit.max(1) => GapSearch::NoneUpTo((u(f)?, u(l)?)),
+        _ => GapSearch::NoneAfter,
+    })
+}
+
+/// Splits a gap of the other tokens' stream that failed again in two halves (final review L2): one
+/// `split` row of its blocks, which ends it, and one `gap` row for each half, which is its first
+/// try, all with `reason`, in one transaction. Each half is tried an hour later, and split again
+/// until one block is left, so a block that cannot be read hides only itself.
+pub async fn split_other_gap(
+    pool: &PgPool,
+    network: &str,
+    gap: OtherGap,
+    head: &Header,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    let mid = gap.first + (gap.last - gap.first) / 2;
+    let mut tx = pool.begin().await?;
+    for (first, last, outcome) in [
+        (gap.first, gap.last, "split"),
+        (gap.first, mid, "gap"),
+        (mid + 1, gap.last, "gap"),
+    ] {
+        sqlx::query(
+            "INSERT INTO other_token_ranges (network, first_block, last_block, outcome, \
+               final_block_number, final_block_hash, reason) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(network)
+        .bind(i64_of(first)?)
+        .bind(i64_of(last)?)
+        .bind(outcome)
+        .bind(i64_of(head.number)?)
+        .bind(head.hash.as_slice())
+        .bind(reason)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
 }
 
 /// Gives up a gap of the other tokens' stream after its tries (migration 0152): one `abandoned`

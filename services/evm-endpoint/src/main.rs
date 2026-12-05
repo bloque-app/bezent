@@ -30,7 +30,7 @@ use std::time::Duration;
 use bezent_evm_endpoint::broadcast::Broadcast;
 use bezent_evm_endpoint::config::Config;
 use bezent_evm_endpoint::network::{self, Identity};
-use bezent_evm_endpoint::observe::{Follower, Watch};
+use bezent_evm_endpoint::observe::{Follower, Memory, OTHER_READ_LIMIT, Watch};
 use bezent_evm_endpoint::pass::OtherBounds;
 use bezent_evm_endpoint::proof::Prover;
 use bezent_evm_endpoint::rpc::{Http, Rpc};
@@ -197,6 +197,8 @@ async fn run(config: Config) -> Result<(), String> {
     // Whether the pass before failed (the store, the prover): while it did, a walk's progress is not
     // health. False at start, so a first backlog walk beats.
     let mut last_pass_failed = false;
+    // What the follower keeps from one pass to the next (GHSA-36gm-47hq-pfx7).
+    let memory = Memory::default();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -226,6 +228,7 @@ async fn run(config: Config) -> Result<(), String> {
             start_block: config.start_block,
             max_range: config.max_range,
             max_ranges_per_step: config.max_ranges_per_step,
+            memory: &memory,
         };
         let submitter = Submitter {
             pair: &pair,
@@ -258,6 +261,7 @@ async fn run(config: Config) -> Result<(), String> {
             &prover,
             OtherBounds {
                 budget: Duration::from_millis(config.other_budget_ms),
+                read_limit: OTHER_READ_LIMIT,
                 max_tries: config.other_gap_max_tries,
             },
             // Progress beats the health check unless the pass before failed: while it did, a

@@ -382,6 +382,9 @@ fn transport_text(e: &TransportRpcError<TransportErrorKind>) -> String {
             TransportErrorKind::Custom(source) if is_timeout(source.as_ref()) => {
                 "the request timed out".into()
             }
+            TransportErrorKind::Custom(source) if is_connect(source.as_ref()) => {
+                format!("transport error: {CONNECTION_FAILED}")
+            }
             _ => "transport error".into(),
         },
         TransportRpcError::NullResp => "a null answer".into(),
@@ -390,6 +393,28 @@ fn transport_text(e: &TransportRpcError<TransportErrorKind>) -> String {
         }
         other => other.to_string(),
     }
+}
+
+/// How a provider's error says that no connection to it could be made: no address for its name
+/// (DNS), a refused or unreachable connection, or a TLS handshake that failed. Only this, and a
+/// rate limit, says nothing about what was asked; the EVM follower reads a range again in halves
+/// on any other failure ([`crate::observe::size_cannot_help`], GHSA-36gm-47hq-pfx7).
+pub const CONNECTION_FAILED: &str = "the connection failed";
+
+/// Whether `source` (or one it wraps) is reqwest's failure to connect: resolving the name,
+/// connecting, or the TLS handshake. Only the kind is looked at; its text, which names the URL,
+/// is not.
+fn is_connect(source: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(source);
+    while let Some(e) = current {
+        if e.downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_connect)
+        {
+            return true;
+        }
+        current = e.source();
+    }
+    false
 }
 
 /// Whether `source` (or one it wraps) is reqwest's timeout: a hang reads differently in a log
