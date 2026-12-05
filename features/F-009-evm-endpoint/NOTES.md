@@ -57,7 +57,7 @@ are configuration plus their fork tests (`M-2`).
 9. **Preparation**: gas is the higher of the two estimates times the margin, bounded by `max_gas`; fees are twice the
    higher base fee plus the **lower** priority fee, clamped down to `priority_fee_base_multiple` times the base fee
    and up to `min_priority_fee_per_gas` (since GHSA-36gm-47hq-pfx7; Polygon PoS declares 25 gwei, 4 and a tolerance
-   of 25 gwei; two answers further apart than `priority_fee_tolerance` once clamped are unknown, prepare nothing and
+   of 100 gwei, since honest providers often differ by more than 25 gwei under load; two answers further apart than `priority_fee_tolerance` once clamped are unknown, prepare nothing and
    are recorded in `evm_read_anomalies`), capped by `max_fee_per_gas`; a cancel adds an eighth to the clamped tip. The
    three keys are required on any chain id that is not a test network's. The lane must hold the fee. A failure is
    a failed dry run with the network's words (`fee: …`, `InsufficientBalance … fee`, `Roles: ConditionViolation(…)`).
@@ -204,15 +204,37 @@ watermark, every arrival and every payout proof. Fixed:
   (one `gap` row per try, `other_token_gaps.tries`), are retried at most one a pass, and are given up after
   `other_gap_max_tries` (24, a day): an `abandoned` row and an `other-token-gap-abandoned` read anomaly. The
   stream's open gaps are `other_token_open_gaps` in `ops_observables()`.
-- **Halving** is for a provider's size limit (`-32005`, "limit exceeded", "too many", a response too large, a block
-  range too wide) and for the two providers disagreeing; a timeout or a connection error is a gap of the whole range at
-  once, as before the advisory.
+- **Halving** was for a provider's size limit and for the two providers disagreeing only (superseded by fix round
+  2, H1, below).
 - **Receipts** are compared on the logs read from them only (the emitter's references, the vault's transfers out).
 - **S1 for a removed token**: the vault's `Transfer`s out are read for every token ever admitted on the network
   (`admitted_token_history`, kept by a trigger on `admitted_tokens`), so a payout's proof stays unknown when the
   vault moved a token no longer admitted beside its reference.
 - **Catch-up**: 0152 seeds `other_token_ranges` with one read range per EVM origin network up to its watermark (the
   endpoint before it read every token's transfers that far), and indexes `observations (network, block_number)`.
+
+**Fix round 2** (review r7-evm-final-review, 2026-12-05):
+
+- **H1, halving on any failure**: the walk halves a range that fails for any reason but a failed connection (DNS,
+  TCP, TLS: `rpc::CONNECTION_FAILED`) or a rate limit (HTTP 429), since a public provider answers a range too heavy
+  for it with a timeout, a 5xx or a cap in words of its own (the round before halved only on recognised cap words; a
+  flood of zero-value transfers of the admitted token into the vault could then hold the watermark for good). Each
+  halving ends the step (`Step::Narrowed`), which beats the health check, and the next step goes on at the halved
+  size (`observe::Memory`, kept from pass to pass in the process), so a range is read or is one block within
+  `halvings(max_range)` failed reads (7 at 100 blocks), never 7 timeouts in one step past the health allowance. A
+  one-block range that still fails is a gap, as before.
+- **M1, the other stream's budget never cuts a read unrecorded**: `other_budget_ms` is the time after which the stream
+  starts no read; a read in flight ends, or is cut at `OTHER_READ_LIMIT` (65 s: two request timeouts and a margin) and
+  recorded as a failed try of its range. A range the stream cannot narrow in its budget is recorded as a gap and
+  passed, so the stream never stops on one range. `other_budget_ms` is at most 50 000 (budget and one read stay
+  within the 120 s health allowance); a pass at the final point beats the health check before the stream.
+  `ops_observables()` has `other_token_lag_blocks` (the watermark less the stream's frontier), with an alarm in
+  `deploy/runbooks/alerts.md`.
+- **L1**: Polygon's suggested `priority_fee_tolerance` is 100 gwei (fixtures and examples).
+- **L2**: a gap of more than one block that fails again for a reason a smaller range may not have is split: a `split`
+  row of its blocks ends it, and each half is a gap of its own (its first try), so a junk block hides only itself.
+- **L3**: the search for a gap to retry walks the distinct gaps through the `gap` rows' index, at most 256 per pass,
+  going on where the last search stopped; it never scans or groups every `gap` row.
 
 Left: a watched token's own logs still have to fit a provider's cap one block at a time (gas bounds them to a few
 thousand per block on Polygon today); a stream of junk an attacker pays for, if the providers answer it, is still
