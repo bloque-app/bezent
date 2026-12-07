@@ -65,10 +65,12 @@ async fn req_pn_2_requests_outside_the_grant_are_refused(pool: PgPool) {
     });
     let (status, _) = ingress.post("/v0/refunds", BETA, &refund).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // Expiry fixtures sit a century out: the ingress checks them against the wall clock (REQ-LM-2), so a
+    // fixed near date would start failing the day it passes.
     let extras = json!({
         "request_reference": "ref-3",
         "redemption_reference": "0x01",
-        "expires_at": "2026-12-01T00:00:00Z",
+        "expires_at": "2126-12-01T00:00:00Z",
     });
     let (status, _) = ingress.post("/v0/withdrawals/extras", BETA, &extras).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -789,30 +791,30 @@ async fn req_rq_4_a_withdrawals_extras_are_added_by_its_redemptions_reference(po
     let extras = json!({
         "request_reference": "x-1",
         "redemption_reference": "0xA1",
-        "expires_at": "2026-12-01T00:00:00Z",
+        "expires_at": "2126-12-01T00:00:00Z",
     });
     let (status, answer) = ingress.post("/v0/withdrawals/extras", ALPHA, &extras).await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
     assert_eq!(answer["kind"], "withdrawal");
     assert_eq!(answer["bridge_reference"], "bz-w-a1");
-    assert_eq!(answer["expires_at"], "2026-12-01T00:00:00Z");
+    assert_eq!(answer["expires_at"], "2126-12-01T00:00:00Z");
 
     // Once per withdrawal: a second set of extras is refused, and changes nothing.
     let again = json!({
         "request_reference": "x-2",
         "redemption_reference": "0xa1",
-        "expires_at": "2027-01-01T00:00:00Z",
+        "expires_at": "2127-01-01T00:00:00Z",
     });
     let (_, answer) = ingress.post("/v0/withdrawals/extras", ALPHA, &again).await;
     assert_refused(&answer, "ERR-ReferenceConflict");
     let (_, status) = ingress.get("/v0/transfers/by-bridge/bz-w-a1", ALPHA).await;
-    assert_eq!(status["expires_at"], "2026-12-01T00:00:00Z");
+    assert_eq!(status["expires_at"], "2126-12-01T00:00:00Z");
 
     // No withdrawal for the reference.
     let unknown = json!({
         "request_reference": "x-3",
         "redemption_reference": "0xff",
-        "expires_at": "2027-01-01T00:00:00Z",
+        "expires_at": "2127-01-01T00:00:00Z",
     });
     let (_, answer) = ingress
         .post("/v0/withdrawals/extras", ALPHA, &unknown)
@@ -831,7 +833,7 @@ async fn req_rq_4_a_withdrawals_extras_take_no_refund_destination(pool: PgPool) 
     let with_destination = json!({
         "request_reference": "x-1",
         "redemption_reference": "0xa1",
-        "expires_at": "2026-12-01T00:00:00Z",
+        "expires_at": "2126-12-01T00:00:00Z",
         "refund_destination": { "network": ISSUING, "address": ISSUING_ADDRESS },
     });
     let (status, answer) = ingress
@@ -882,7 +884,7 @@ async fn req_rq_4_err_reference_conflict_a_second_requesters_different_extras(po
     let first = json!({
         "request_reference": "x-1",
         "redemption_reference": "0xa1",
-        "expires_at": "2026-12-01T00:00:00Z",
+        "expires_at": "2126-12-01T00:00:00Z",
     });
     let (status, answer) = ingress.post("/v0/withdrawals/extras", ALPHA, &first).await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
@@ -891,7 +893,7 @@ async fn req_rq_4_err_reference_conflict_a_second_requesters_different_extras(po
     let second = json!({
         "request_reference": "y-1",
         "redemption_reference": "0xa1",
-        "expires_at": "2027-06-01T00:00:00Z",
+        "expires_at": "2127-06-01T00:00:00Z",
     });
     let (status, answer) = ingress.post("/v0/withdrawals/extras", BETA, &second).await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
@@ -899,7 +901,7 @@ async fn req_rq_4_err_reference_conflict_a_second_requesters_different_extras(po
     // It reaches nothing of the withdrawal, which keeps the first's expiry.
     assert!(answer.get("expires_at").is_none(), "{answer}");
     let (_, status) = ingress.get("/v0/transfers/by-bridge/bz-w-a1", ALPHA).await;
-    assert_eq!(status["expires_at"], "2026-12-01T00:00:00Z");
+    assert_eq!(status["expires_at"], "2126-12-01T00:00:00Z");
 }
 
 /// `REQ-RQ-4`: for an attested backend only the requester holding the attesting grant may add
@@ -923,7 +925,7 @@ async fn req_rq_4_extras_of_an_attested_backend_need_the_attesting_grant(pool: P
     let extras = json!({
         "request_reference": "x-1",
         "redemption_reference": "0xb1",
-        "expires_at": "2026-12-01T00:00:00Z",
+        "expires_at": "2126-12-01T00:00:00Z",
     });
     let (status, answer) = ingress.post("/v0/withdrawals/extras", BETA, &extras).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
@@ -1114,12 +1116,12 @@ async fn req_id_4_a_second_requesters_extras_on_one_redemption_are_refused_and_s
         (
             ALPHA,
             json!({ "request_reference": "x-a", "redemption_reference": "0xa1",
-                "expires_at": "2026-12-01T00:00:00Z" }),
+                "expires_at": "2126-12-01T00:00:00Z" }),
         ),
         (
             BETA,
             json!({ "request_reference": "x-b", "redemption_reference": "0xa1",
-                "expires_at": "2027-01-01T00:00:00Z" }),
+                "expires_at": "2127-01-01T00:00:00Z" }),
         ),
         (
             ALPHA,
@@ -1203,7 +1205,7 @@ async fn req_id_4_a_second_requesters_extras_on_one_redemption_are_refused_and_s
     )
     .await;
     assert!(
-        ["2026", "2027"].contains(&expiry.as_str()),
+        ["2126", "2127"].contains(&expiry.as_str()),
         "one requester wrote the withdrawal: {expiry}"
     );
 }
