@@ -257,9 +257,18 @@ watermark, every arrival and every payout proof. Fixed:
 Left: a gap retry of the other tokens' stream is not budgeted and runs before its forward reads, so many due gaps
 whose retries time out can starve the forward reads (review r10 D; visible in `other_token_lag_blocks`); a follow-up.
 The other stream does not yet halve a range refused again and again (it records the gap and retries it later).
-A watched token's own logs still have to fit a provider's cap one block at a time (gas bounds them to a few
-thousand per block on Polygon today); a stream of junk an attacker pays for, if the providers answer it, is still
-recorded; the deployment's configuration must declare the three priority fee keys before this build starts on a
+A watched token's own logs still have to fit a provider's cap one block at a time. Gas bounds them, but not to "a
+few thousand" (the estimate of an earlier round, which was too low): a contract looping the admitted token's
+`transfer(vault, 0)` with every slot warm pays about 3 000 to 4 500 gas a call (the `LOG3` at 1 756, about six warm
+reads, the call overhead), so one 45 M-gas block (the limit is assumed, not checked) holds some 10 000 to 15 000
+`Transfer(*, vault)` logs, against the 10 000-result `eth_getLogs` caps common among providers (the real caps of the
+production providers are not verified: confirming them on a fork or testnet, never against a live provider, is a
+recorded follow-up of review rw-36gm F2). If every pair holds a provider whose cap is below that count, such a block
+stays a one-block gap on every pass: the watermark and the proofs wait (fail closed, nothing admitted is skipped), the
+health check fails and the endpoint restarts in a loop until an operator adds a provider with a higher cap or none
+(`deploy/runbooks/alerts.md`, "A one-block gap that never reads"). A fallback that reads a one-block range's
+receipts, and filters locally, would remove the dependence on the cap; it is not built. A stream of junk an attacker
+pays for, if the providers answer it, is still recorded; the deployment's configuration must declare the three priority fee keys before this build starts on a
 production network.
 
 ## M-2: Base and BNB Chain (implementer, 2026-11-03, issue #30)
