@@ -23,7 +23,15 @@
 --     at position kind `transaction` naming it, not withdrawn), and when its delivery's on-chain
 --     reference is recorded on that network in a mint, refund mint or payout leg not withdrawn: the
 --     same evidence each endpoint already refuses to prove past (the Kreivo endpoint's single-use
---     check, the EVM endpoint's `disagrees`, the sidecar driver's `include` check).
+--     check, the EVM endpoint's `disagrees`, the sidecar driver's `include` check). This narrows the
+--     forgery of a proof by the endpoint's own login (audit item 2); it does not close it. That
+--     login also writes the `final_heads` and `observation_outcomes` this check reads, so it can
+--     still win a race against its own prover by two paths: a self-recorded final head at a
+--     future height, and a self-recorded `withdrawn` outcome on an inclusion. Either leaves a trace
+--     (a later head conflict). A full close needs a second chain witness, outside this trust model.
+--     Follow-up, not done here: refuse a `withdrawn` outcome unless a recorded final head at that
+--     height carries another hash. Items 1 (withdrawals) and 3 (intake) are closed for the core and
+--     ingress logins.
 --   * A request's time and limits are the store's (REQ-LM-1, REQ-LM-2, REQ-CV-2). A transfer inserted
 --     by any login but the owner takes `created_at` from the store's clock (`now()`), whatever the
 --     insert says: the route's window (route_window_used(), 0150) counts by it. A deposit accepted

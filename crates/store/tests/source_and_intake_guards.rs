@@ -225,8 +225,9 @@ async fn req_ot_1_req_ot_2_a_withdrawal_names_its_redemption_and_nothing_else(po
         .await
     );
 
-    // Taken once more, for good, then its reference cannot be moved off the redemption's by the
-    // one column the core may update.
+    // Taken once more, for good. Its reference cannot be moved off the redemption's by the one
+    // column the core may update, but that refusal is the older write-once guard's (INV-2), not
+    // this guard's: it is named, so the test says which guard it shows.
     sqlx::raw_sql(&withdrawal(&[]))
         .execute(&core)
         .await
@@ -241,6 +242,47 @@ async fn req_ot_1_req_ot_2_a_withdrawal_names_its_redemption_and_nothing_else(po
         &err,
         bezent_store::REFUSAL_SQLSTATE,
         "a moved on-chain reference",
+    );
+    assert!(
+        err.to_string().contains("write-once (INV-2)"),
+        "the moved reference is refused by the write-once guard: {err}"
+    );
+
+    // The UPDATE arm of this guard itself. Every column it watches is held by an older guard once
+    // set (0003, 0014), so the one path left is the first write of a column that is still NULL: a
+    // withdrawal the owner recorded without its reference (a drill, a restore), whose reference the
+    // core then sets, the one column it may update. The write-once guard lets that first write
+    // through, so a refusal here can only be this guard's (REQ-OT-2): the reference must be the
+    // redemption's.
+    redemption(&pool, 11, "redemption", true, evm_137).await;
+    exec(
+        &pool,
+        &withdrawal(&[
+            ("bridge_reference", "'bz-w-null-ref'"),
+            ("request_reference", "'redemption:redeemer-1:0x55:null-ref'"),
+            ("on_chain_reference", "NULL"),
+            (
+                "destination_reference",
+                "'\\x0707070707070707070707070707070707070707070707070707070707070707'",
+            ),
+            ("source_block_number", "11"),
+        ]),
+    )
+    .await;
+    let err = attempt(
+        &core,
+        "UPDATE transfers SET on_chain_reference = '\\x56' WHERE bridge_reference = 'bz-w-null-ref'",
+    )
+    .await
+    .expect_err("the core set a withdrawal's reference to another than its redemption's");
+    assert_refusal(
+        &err,
+        "REQ-OT-2",
+        "a first reference that is not the redemption's",
+    );
+    assert!(
+        !err.to_string().contains("INV-2"),
+        "refused by the withdrawal guard, not the write-once one: {err}"
     );
 
     // The owner (drills, restores, NFR-7) is not held to it.
