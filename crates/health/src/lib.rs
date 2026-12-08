@@ -150,21 +150,7 @@ impl Heartbeat {
         if !self.private_dir {
             return Ok(());
         }
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-        let dir = Self::default_dir();
-        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        let meta = std::fs::symlink_metadata(&dir)?;
-        if !meta.is_dir() || meta.uid() != effective_uid() || meta.mode() & 0o077 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the heartbeat directory is not private to this user",
-            ));
-        }
-        Ok(())
+        ensure_private_dir(&Self::default_dir(), effective_uid())
     }
 
     /// Removes an earlier run's file, and any temporary file a beat of it left. Call it at start,
@@ -273,6 +259,25 @@ impl Heartbeat {
     }
 }
 
+/// Creates `dir` (0700) if it is missing, and refuses one that is not a directory (a link included)
+/// owned by `uid` without group or other access.
+fn ensure_private_dir(dir: &Path, uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the heartbeat directory is not private to this user",
+        ));
+    }
+    Ok(())
+}
+
 /// The user the process runs as.
 fn effective_uid() -> u32 {
     rustix::process::geteuid().as_raw()
@@ -302,3 +307,114 @@ pub fn report(name: &str, result: Result<(), String>) -> ExitCode {
 /// The line printed when the configuration cannot be read. Fixed: a parse error can quote the line
 /// that failed, and a line of a configuration may be a secret.
 pub const CONFIGURATION_UNREADABLE: &str = "configuration unreadable";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("bezent-health-unit-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn denied(result: io::Result<()>) -> bool {
+        matches!(result, Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
+    }
+
+    #[test]
+    fn issue_166_a_missing_private_directory_is_created_0700_and_accepted_again() {
+        let dir = scratch("create").join("private");
+        ensure_private_dir(&dir, effective_uid()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        ensure_private_dir(&dir, effective_uid()).unwrap();
+    }
+
+    #[test]
+    fn issue_166_a_directory_of_another_owner_is_refused() {
+        // The test cannot chown to a user it is not; it asks for another uid instead, which a
+        // directory of this user's is, to the check, a directory of someone else.
+        let dir = scratch("owner").join("private");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(denied(ensure_private_dir(&dir, effective_uid() + 1)));
+        ensure_private_dir(&dir, effective_uid()).unwrap();
+    }
+
+    #[test]
+    fn issue_166_a_directory_open_to_group_or_other_is_refused() {
+        for mode in [0o750, 0o705, 0o755, 0o770] {
+            let dir = scratch(&format!("mode{mode:o}")).join("private");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                denied(ensure_private_dir(&dir, effective_uid())),
+                "{mode:o}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_166_a_link_to_a_private_directory_is_refused() {
+        let base = scratch("link");
+        let real = base.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // The target is private and ours: only the link itself is what is refused.
+        ensure_private_dir(&real, effective_uid()).unwrap();
+        assert!(denied(ensure_private_dir(&link, effective_uid())));
+    }
+
+    /// The temporary file of the next beat of `path`, as `beat_at` will name it.
+    fn next_temporary(path: &Path) -> PathBuf {
+        let mut name = path.file_name().unwrap().to_owned();
+        name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            TEMPORARY.load(Ordering::Relaxed)
+        ));
+        path.with_file_name(name)
+    }
+
+    /// The temporary name comes from a counter shared by every beat of the process: two tests
+    /// beating at once could take the name the other has planted.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn issue_166_a_beat_never_writes_into_a_file_already_at_its_temporary_path() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let path = scratch("temporary-file").join("beat");
+        let hb = Heartbeat::new(&path);
+        let temp = next_temporary(&path);
+        std::fs::write(&temp, "planted\n").unwrap();
+        let err = hb.beat().expect_err("a beat wrote over an existing file");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!path.exists(), "no beat was published");
+        hb.beat().unwrap();
+        assert_eq!(hb.check(Duration::from_secs(30)), Ok(()));
+    }
+
+    #[test]
+    fn issue_166_a_beat_never_follows_a_link_at_its_temporary_path() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let base = scratch("temporary-link");
+        let path = base.join("beat");
+        let hb = Heartbeat::new(&path);
+        let target = base.join("target");
+        std::fs::write(&target, "keep\n").unwrap();
+        std::os::unix::fs::symlink(&target, next_temporary(&path)).unwrap();
+        assert!(hb.beat().is_err(), "a beat followed a link");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+        assert!(!path.exists());
+        hb.beat().unwrap();
+        assert_eq!(hb.check(Duration::from_secs(30)), Ok(()));
+    }
+}

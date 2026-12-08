@@ -191,19 +191,35 @@ fn issue_166_the_default_directory_is_private_and_the_file_is_not_world_readable
 #[test]
 fn issue_166_a_beat_never_follows_a_link_at_its_path_or_reads_through_one() {
     let target = temp("link-target");
-    std::fs::write(&target, "keep\n").unwrap();
+    // A fresh, valid beat: read through the link, the check would call the service alive.
+    let fresh = |when: SystemTime| {
+        format!(
+            "{}\n",
+            when.duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        )
+    };
+    let planted = fresh(SystemTime::now());
+    std::fs::write(&target, &planted).unwrap();
     let link = temp("link");
     let _ = std::fs::remove_file(&link);
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    // The check refuses to read through a link.
+    // The check refuses to read through a link: the file it points at says "alive", and the check
+    // still finds no heartbeat.
     let hb = Heartbeat::new(&link);
+    assert_eq!(
+        Heartbeat::new(&target).check(Duration::from_secs(30)),
+        Ok(()),
+        "the target alone is a fresh beat"
+    );
     assert_eq!(
         hb.check(Duration::from_secs(30)),
         Err(Unhealthy::NoHeartbeat)
     );
     // A beat replaces the link itself and leaves its target as it was.
     hb.beat().unwrap();
-    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), planted);
     assert!(
         !std::fs::symlink_metadata(&link)
             .unwrap()

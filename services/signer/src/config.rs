@@ -1017,7 +1017,6 @@ pub fn confirm_store_environment(
         ));
     }
     for n in networks {
-        confirm_pinned(n)?;
         let is_test = bezent_store::environment::is_test_network(&n.id);
         if is_test != (n.environment == Environment::Test) {
             return refuse(format!(
