@@ -443,6 +443,42 @@ async fn ghsa_4m53_declared_ceilings_bound_each_field(
     );
 }
 
+/// A recorded signature is returned as it was, even when the ceilings are lowered afterwards: the
+/// replay answers before the ceiling check (`AC-D2.1`, unchanged by the fix), while a new intent
+/// of the same kind meets the lowered ceiling and is refused.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_4m53_a_recorded_signature_is_replayed_after_a_ceiling_is_lowered(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let f = Fixture::new(pool, connect).await;
+    let id = f.intent("polygon-test", "payout", None, "1", None).await;
+    let Outcome::Signed(first) = f.signer.sign(id).await else {
+        panic!("the fixture's payout is signed under the default ceilings");
+    };
+    assert!(!first.replayed);
+
+    // The same signer data, restarted with a gas ceiling below the payout's gas.
+    let mut json = config_json(&f.dir, my_uid(), TOKEN);
+    json["networks"][1]["max_gas"] = 1u64.into();
+    let config = Config::parse(json.to_string().as_bytes()).unwrap();
+    let (lowered, _log, policy) = Fixture::start(&config, &f.connect).await;
+    assert_eq!(
+        policy.network("polygon-test").unwrap().ceilings.max_gas,
+        Some(1)
+    );
+    let signed = f.signatures().await;
+
+    let Outcome::Signed(again) = lowered.sign(id).await else {
+        panic!("the recorded signature is returned after the ceiling is lowered");
+    };
+    assert!(again.replayed);
+    assert_eq!(f.signatures().await, signed, "nothing new is signed");
+    // The ceiling is live: a new intent past it is refused.
+    let fresh = f.intent("polygon-test", "payout", None, "1", None).await;
+    assert_over_ceiling(lowered.sign(fresh).await, "gas");
+}
+
 /// The fixture's test keys, presented as a production signing service's: how a test reaches the
 /// start-up checks of a production configuration without a production key.
 struct AsProduction(FileBackend);

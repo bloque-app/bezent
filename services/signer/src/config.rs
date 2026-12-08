@@ -578,6 +578,7 @@ impl Ceilings {
     /// Why an EIP-1559 payout's fees or gas are past these ceilings, if they are: a ceiling not
     /// declared refuses everything. The priority fee is also never above the max fee.
     pub fn evm_excess(&self, tx: &crate::delivery::EvmTx) -> Option<String> {
+        // The `None` arm is defensive: start-up refuses a production network with a missing ceiling.
         let over = |what: &str, value: u128, ceiling: Option<u128>| match ceiling {
             None => Some(format!("{what} has no ceiling declared for the network")),
             Some(c) if value > c => Some(format!("{what} {value} is above the ceiling {c}")),
@@ -605,6 +606,7 @@ impl Ceilings {
     /// Why a Kreivo contract call's tip, weight or storage deposit limit is past these ceilings,
     /// if it is: a ceiling not declared, or a call with no storage deposit limit, refuses.
     pub fn kreivo_excess(&self, tx: &crate::delivery::KreivoTx) -> Option<String> {
+        // The `None` arm is defensive: start-up refuses a production network with a missing ceiling.
         let over = |what: &str, value: u128, ceiling: Option<u128>| match ceiling {
             None => Some(format!("{what} has no ceiling declared for the network")),
             Some(c) if value > c => Some(format!("{what} {value} is above the ceiling {c}")),
