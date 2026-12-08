@@ -27,8 +27,12 @@
 --     forgery of a proof by the endpoint's own login (audit item 2); it does not close it. That
 --     login also writes the `final_heads` and `observation_outcomes` this check reads, so it can
 --     still win a race against its own prover by two paths: a self-recorded final head at a
---     future height, and a self-recorded `withdrawn` outcome on an inclusion. Either leaves a trace
---     (a later head conflict). A full close needs a second chain witness, outside this trust model.
+--     future height, and a self-recorded `withdrawn` outcome on an inclusion. Only the first leaves a
+--     head conflict as a trace (the forged head blocks the honest head at that height). The second
+--     leaves none: the honest observer's insert is `ON CONFLICT DO NOTHING` and writes its `final`
+--     outcome only for a new observation, so what remains is a `withdrawn` outcome with no recorded
+--     head behind it, which the follow-up below would refuse. A full close needs a second chain
+--     witness, outside this trust model.
 --     Follow-up, not done here: refuse a `withdrawn` outcome unless a recorded final head at that
 --     height carries another hash. Items 1 (withdrawals) and 3 (intake) are closed for the core and
 --     ingress logins.
