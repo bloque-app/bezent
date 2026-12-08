@@ -2004,3 +2004,120 @@ async fn ghsa_36gm_final_c_a_range_refused_again_and_again_is_tried_in_halves(
     );
     f.chain.fail_wide_logs(None);
 }
+
+/// GHSA-36gm-47hq-pfx7 (review rw-36gm, F1): a token that was not watched when the walk read the
+/// block of its `Transfer` to the vault, and is admitted (or declared a convertible) at a restart
+/// before the other tokens' stream has read that block, still has its arrival recorded. The stream
+/// reads every token's transfer, not only the unwatched ones' (`INV-10`'s coordinate dedupe skips
+/// what the walk already recorded), so a change of declarations between the walk and the stream
+/// loses nothing (`REQ-IN-6`: an arrival MUST NOT be dropped).
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_rw36_f1_a_token_admitted_before_the_stream_read_its_arrival_still_records_it(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let mut f = Fixture::new(pool, connect, 3).await;
+    let (admitted, convertible) = (Address::repeat_byte(0x5b), Address::repeat_byte(0x5c));
+    let h = f.chain.mine();
+    for (log_index, token, amount) in [(0, admitted, 11u64), (1, convertible, 22u64)] {
+        transfer_log(
+            &f.chain,
+            h.number,
+            log_index,
+            tx(h.number as u8),
+            token,
+            depositor(),
+            vault(),
+            U256::from(amount),
+        );
+    }
+    f.chain.finalize(h.number);
+    // The walk reads the block while neither token is declared: its transfers are no business of
+    // the watermark. The stream (it never ran) has not read it yet.
+    loop {
+        match f.follower().step().await.unwrap() {
+            Step::Read { .. } | Step::Narrowed { .. } => continue,
+            Step::CaughtUp { .. } => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(observations(&f).await, vec![]);
+    // The endpoint restarts with the tokens declared.
+    f.declarations.tokens.insert(
+        admitted,
+        bezent_evm_endpoint::network::Token {
+            text: admitted.to_string(),
+            asset: common::ASSET.into(),
+        },
+    );
+    f.convertibles.push((convertible, pool_address()));
+    other(&f).await;
+    let rows = observations(&f).await;
+    let found: Vec<(i64, Option<String>)> = rows.iter().map(|r| (r.0, r.3.clone())).collect();
+    assert_eq!(
+        found,
+        vec![
+            (h.number as i64, Some("11".to_string())),
+            (h.number as i64, Some("22".to_string())),
+        ],
+        "{rows:?}"
+    );
+    // The stream passed the block: nothing is left to read, and nothing is read twice.
+    other(&f).await;
+    assert_eq!(observations(&f).await.len(), 2);
+}
+
+/// GHSA-36gm-47hq-pfx7 (review rw-36gm, F3; the earlier review's L1): a range the head clips short
+/// (often one block, while the walk is caught up) is no read at the size the walk learned under a
+/// flood, so it does not count towards growing that size back. After `GROW_AFTER` of them in a row
+/// the size would be doubled with no evidence that it reads, and the next backlog would pay the
+/// failed reads again.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_rw36_f3_reads_clipped_by_the_head_do_not_grow_the_size_back(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    use bezent_evm_endpoint::observe::{Follower, GROW_AFTER, Memory};
+    const WIDEST: u64 = 16;
+    let f = Fixture::new(pool, connect, 3).await;
+    assert_eq!(caught_up(&f).await, Step::CaughtUp { watermark: 2 });
+    let memory = Memory::default();
+    let follower = || Follower {
+        max_range: 100,
+        max_ranges_per_step: 1,
+        memory: &memory,
+        ..f.follower()
+    };
+    // A backlog that no provider reads wider than `WIDEST` of: the walk narrows to a size that
+    // reads, and is caught up with the head at that size (two reads, fewer than `GROW_AFTER`).
+    f.chain
+        .fail_wide_logs(Some((WIDEST, "a: eth_getLogs: the request timed out")));
+    f.advance(30);
+    let mut narrowed = 0;
+    loop {
+        match follower().step().await.unwrap() {
+            Step::Narrowed { .. } => narrowed += 1,
+            Step::Read { .. } => {}
+            Step::CaughtUp { .. } => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(narrowed, 1);
+    // Then one block at a time at the head, far more of them than the streak that grows the size.
+    for _ in 0..4 * GROW_AFTER {
+        f.advance(1);
+        let step = follower().step().await.unwrap();
+        assert!(
+            matches!(step, Step::Read { first, last, .. } if first == last),
+            "{step:?}"
+        );
+    }
+    // The next backlog is read at a size that reads, as it was before the walk was caught up: no
+    // failed read to learn it again.
+    f.advance(300);
+    let step = follower().step().await.unwrap();
+    assert!(
+        matches!(step, Step::Read { first, last, .. } if last - first < WIDEST),
+        "the backlog was read at a size grown with no evidence: {step:?}"
+    );
+}

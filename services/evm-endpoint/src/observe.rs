@@ -48,7 +48,9 @@
 //! references and the vault's transfers out of those tokens are compared between the providers.
 //!
 //! **Other tokens** (`REQ-IN-6`): a token that is not watched still reaches the vault, and is an
-//! unassociated arrival a refund may name. Its `Transfer`s to the vault (not those of nothing), and
+//! unassociated arrival a refund may name. Its `Transfer`s to the vault (not those of nothing; of any
+//! token, for a token declared since the walk read the block left its arrival to this stream, and
+//! the coordinate dedupe skips what the walk recorded, review rw-36gm F1), and
 //! the emitter's bare `Reference`s, are read by a stream of their own, up to the watermark and
 //! never past it, recorded in `other_token_ranges` (migration 0152), never in `observation_ranges`.
 //! A range it cannot read is a gap there, which it passes and tries again an hour later, at most
@@ -798,7 +800,7 @@ impl<R: Rpc> Follower<'_, R> {
     /// size and ends the step ([`Step::Narrowed`]), so the loop beats the health check while a
     /// heavy range is narrowed and the next step goes on at the halved size; only a block that
     /// cannot be read alone, or a range a provider refused ([`Failure::refused`]), is a gap
-    /// (GHSA-36gm-47hq-pfx7, final review H1). [`GROW_AFTER`] ranges read in a row at one size
+    /// (GHSA-36gm-47hq-pfx7, final review H1). [`GROW_AFTER`] whole ranges (not one the head clips short) read in a row at one size
     /// double it, back up to `max_range`; any failure starts that count again (final review B).
     /// A range refused [`REFUSALS_BEFORE_HALVING`] times in a row from the same block is a gap
     /// still, and the next try reads it at half the size (final review C). So a range costs at
@@ -817,6 +819,8 @@ impl<R: Rpc> Follower<'_, R> {
         let mut size = self.memory.size(full);
         while next <= head.number && ranges < self.max_ranges_per_step.max(1) {
             let last = head.number.min(next.saturating_add(size - 1));
+            // A range the head clips short is no evidence that `size` reads (review rw-36gm, F3).
+            let whole = last - next + 1 == size;
             match self.read_range(next, last).await {
                 Ok(found) => {
                     recorded += self
@@ -827,7 +831,7 @@ impl<R: Rpc> Follower<'_, R> {
                     self.memory.clear_refusals();
                     // Final review B: grown only after `GROW_AFTER` reads in a row at this size, so
                     // a size that just failed is not tried again after a single read.
-                    if size < full && self.memory.read_one() >= GROW_AFTER {
+                    if size < full && whole && self.memory.read_one() >= GROW_AFTER {
                         size = size.saturating_mul(2).min(full);
                         self.memory.set_size(size);
                     }
@@ -1281,12 +1285,13 @@ impl<R: Rpc> Follower<'_, R> {
     }
 
     /// The vault's logs in blocks `first` to `last` that the watermark does not wait for
-    /// (module documentation, "Other tokens"): the `Transfer`s to the vault of any token that is
-    /// not watched, but those of nothing, and the emitter's `Reference`s, checked and classified
-    /// as [`Follower::read_range`]'s are.
+    /// (module documentation, "Other tokens"): the `Transfer`s to the vault of any token but those
+    /// of nothing, and the emitter's `Reference`s, checked and classified as
+    /// [`Follower::read_range`]'s are. A watched token's are read too, for the declarations may
+    /// have changed since the walk read the block; what the walk recorded is skipped at its
+    /// coordinate (`INV-10`).
     pub async fn read_other_range(&self, first: u64, last: u64) -> Result<Vec<Observed>, Failure> {
         let w = &self.watch;
-        let watched = w.watched_tokens();
         let queries = [
             LogQuery {
                 from: first,
@@ -1306,10 +1311,12 @@ impl<R: Rpc> Follower<'_, R> {
                 if l.address == w.emitter && l.topics.first() == Some(&REFERENCE_TOPIC) {
                     return true;
                 }
-                // A watched token's are the watermark's; a transfer of nothing carries nothing.
-                !watched.contains(&l.address)
-                    && !matches!(evm::decode_transfer(&l.topics, &l.data),
-                                 Some((_, _, value)) if value.is_zero())
+                // A transfer of nothing carries nothing. A watched token's are kept: the walk
+                // recorded those it read, and `INV-10`'s coordinate dedupe skips them here, but a
+                // token declared since the walk read its block (a restart) left that block's
+                // transfer to this stream alone (review rw-36gm, F1: `REQ-IN-6`).
+                !matches!(evm::decode_transfer(&l.topics, &l.data),
+                          Some((_, _, value)) if value.is_zero())
             })
             .await?;
         self.assemble(logs).await
