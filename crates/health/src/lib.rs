@@ -23,10 +23,17 @@
 //! that does not hold a time. The service removes the file at start ([`Heartbeat::reset`]), so a file
 //! left on a volume by an earlier run never passes.
 //!
+//! The file lives in a private directory by default (`/tmp/bezent-<uid>`, created 0700 and refused unless
+//! it is a real directory owned by the running user with no group or other access), never directly in
+//! a shared one. Files are created with `O_NOFOLLOW` (the temporary file also `create_new`, with mode
+//! 0600) and read with `O_NOFOLLOW`, so a planted link is never followed. A path named in the
+//! configuration is used as given.
+//!
 //! Every message this crate produces is fixed text: a path, a URL or a configuration value never
 //! reaches the line `health` prints.
 
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -96,6 +103,8 @@ pub enum Beat {
 #[derive(Debug)]
 pub struct Heartbeat {
     path: PathBuf,
+    /// Whether the directory is the default private one, which this crate creates and checks.
+    private_dir: bool,
     failing: AtomicBool,
 }
 
@@ -104,24 +113,50 @@ impl Heartbeat {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
+            private_dir: false,
             failing: AtomicBool::new(false),
         }
     }
 
-    /// The path a service uses when its configuration names none: `/tmp/bezent-<service>.health`.
-    /// A task that mounts its root file system read-only names a writable path in the configuration.
-    pub fn default_path(service: &str) -> PathBuf {
-        PathBuf::from(format!("/tmp/bezent-{service}.health"))
+    /// The directory a service uses when its configuration names no path: `/tmp/bezent-<uid>`, of
+    /// the running user, so another user's files never share it.
+    pub fn default_dir() -> PathBuf {
+        PathBuf::from(format!("/tmp/bezent-{}", effective_uid()))
     }
 
-    /// The heartbeat at the configured path, or at [`Heartbeat::default_path`].
+    /// The path a service uses when its configuration names none:
+    /// `/tmp/bezent-<uid>/<service>.health`, in a private directory ([`Heartbeat::default_dir`]).
+    /// A task that mounts its root file system read-only names a writable path in the configuration.
+    pub fn default_path(service: &str) -> PathBuf {
+        Self::default_dir().join(format!("{service}.health"))
+    }
+
+    /// The heartbeat at the configured path, or at [`Heartbeat::default_path`] in its private
+    /// directory.
     pub fn configured(path: Option<&Path>, service: &str) -> Self {
-        Self::new(path.map_or_else(|| Self::default_path(service), Path::to_path_buf))
+        match path {
+            Some(path) => Self::new(path),
+            None => Self {
+                private_dir: true,
+                ..Self::new(Self::default_path(service))
+            },
+        }
+    }
+
+    /// Creates the default private directory (0700) if it is missing, and refuses one that is not a
+    /// directory (a link included) of the running user without group or other access. Nothing to do
+    /// for a configured path.
+    fn ensure_dir(&self) -> io::Result<()> {
+        if !self.private_dir {
+            return Ok(());
+        }
+        ensure_private_dir(&Self::default_dir(), effective_uid())
     }
 
     /// Removes an earlier run's file, and any temporary file a beat of it left. Call it at start,
     /// before the first beat. A file that is not there is not an error.
     pub fn reset(&self) -> io::Result<()> {
+        self.ensure_dir()?;
         if let (Some(dir), Some(name)) = (self.path.parent(), self.path.file_name()) {
             let prefix = format!("{}.", name.to_string_lossy());
             let dir = if dir.as_os_str().is_empty() {
@@ -152,6 +187,7 @@ impl Heartbeat {
     /// [`Heartbeat::beat`], dated `when`. Written to a temporary file in the same directory and
     /// renamed over the beat, so a reader never sees half of one.
     pub fn beat_at(&self, when: SystemTime) -> io::Result<()> {
+        self.ensure_dir()?;
         let secs = when.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let mut name = self.path.file_name().unwrap_or_default().to_owned();
         name.push(format!(
@@ -160,7 +196,17 @@ impl Heartbeat {
             TEMPORARY.fetch_add(1, Ordering::Relaxed)
         ));
         let temp = self.path.with_file_name(name);
-        let written = std::fs::write(&temp, format!("{secs}\n"))
+        // A new file only (`O_EXCL`), never through a link (`O_NOFOLLOW`), readable by its owner.
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&temp)
+            .and_then(|mut file| {
+                use std::io::Write;
+                file.write_all(format!("{secs}\n").as_bytes())
+            })
             .and_then(|()| std::fs::rename(&temp, &self.path));
         if written.is_err() {
             let _ = std::fs::remove_file(&temp);
@@ -187,7 +233,15 @@ impl Heartbeat {
 
     /// [`Heartbeat::check`] at a given time.
     pub fn check_at(&self, max_age: Duration, now: SystemTime) -> Result<(), Unhealthy> {
-        let text = std::fs::read_to_string(&self.path).map_err(|_| Unhealthy::NoHeartbeat)?;
+        let text = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&self.path)
+            .and_then(|mut file| {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut file, &mut text).map(|_| text)
+            })
+            .map_err(|_| Unhealthy::NoHeartbeat)?;
         let secs: u64 = text.trim().parse().map_err(|_| Unhealthy::NoHeartbeat)?;
         let beat = UNIX_EPOCH + Duration::from_secs(secs);
         let age = match now.duration_since(beat) {
@@ -203,6 +257,30 @@ impl Heartbeat {
         }
         Ok(())
     }
+}
+
+/// Creates `dir` (0700) if it is missing, and refuses one that is not a directory (a link included)
+/// owned by `uid` without group or other access.
+fn ensure_private_dir(dir: &Path, uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the heartbeat directory is not private to this user",
+        ));
+    }
+    Ok(())
+}
+
+/// The user the process runs as.
+fn effective_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
 /// How long a pass of a polling service may take between beats, from its poll interval: three
@@ -229,3 +307,114 @@ pub fn report(name: &str, result: Result<(), String>) -> ExitCode {
 /// The line printed when the configuration cannot be read. Fixed: a parse error can quote the line
 /// that failed, and a line of a configuration may be a secret.
 pub const CONFIGURATION_UNREADABLE: &str = "configuration unreadable";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("bezent-health-unit-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn denied(result: io::Result<()>) -> bool {
+        matches!(result, Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
+    }
+
+    #[test]
+    fn issue_166_a_missing_private_directory_is_created_0700_and_accepted_again() {
+        let dir = scratch("create").join("private");
+        ensure_private_dir(&dir, effective_uid()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        ensure_private_dir(&dir, effective_uid()).unwrap();
+    }
+
+    #[test]
+    fn issue_166_a_directory_of_another_owner_is_refused() {
+        // The test cannot chown to a user it is not; it asks for another uid instead, which a
+        // directory of this user's is, to the check, a directory of someone else.
+        let dir = scratch("owner").join("private");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(denied(ensure_private_dir(&dir, effective_uid() + 1)));
+        ensure_private_dir(&dir, effective_uid()).unwrap();
+    }
+
+    #[test]
+    fn issue_166_a_directory_open_to_group_or_other_is_refused() {
+        for mode in [0o750, 0o705, 0o755, 0o770] {
+            let dir = scratch(&format!("mode{mode:o}")).join("private");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                denied(ensure_private_dir(&dir, effective_uid())),
+                "{mode:o}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_166_a_link_to_a_private_directory_is_refused() {
+        let base = scratch("link");
+        let real = base.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // The target is private and ours: only the link itself is what is refused.
+        ensure_private_dir(&real, effective_uid()).unwrap();
+        assert!(denied(ensure_private_dir(&link, effective_uid())));
+    }
+
+    /// The temporary file of the next beat of `path`, as `beat_at` will name it.
+    fn next_temporary(path: &Path) -> PathBuf {
+        let mut name = path.file_name().unwrap().to_owned();
+        name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            TEMPORARY.load(Ordering::Relaxed)
+        ));
+        path.with_file_name(name)
+    }
+
+    /// The temporary name comes from a counter shared by every beat of the process: two tests
+    /// beating at once could take the name the other has planted.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn issue_166_a_beat_never_writes_into_a_file_already_at_its_temporary_path() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let path = scratch("temporary-file").join("beat");
+        let hb = Heartbeat::new(&path);
+        let temp = next_temporary(&path);
+        std::fs::write(&temp, "planted\n").unwrap();
+        let err = hb.beat().expect_err("a beat wrote over an existing file");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!path.exists(), "no beat was published");
+        hb.beat().unwrap();
+        assert_eq!(hb.check(Duration::from_secs(30)), Ok(()));
+    }
+
+    #[test]
+    fn issue_166_a_beat_never_follows_a_link_at_its_temporary_path() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let base = scratch("temporary-link");
+        let path = base.join("beat");
+        let hb = Heartbeat::new(&path);
+        let target = base.join("target");
+        std::fs::write(&target, "keep\n").unwrap();
+        std::os::unix::fs::symlink(&target, next_temporary(&path)).unwrap();
+        assert!(hb.beat().is_err(), "a beat followed a link");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+        assert!(!path.exists());
+        hb.beat().unwrap();
+        assert_eq!(hb.check(Duration::from_secs(30)), Ok(()));
+    }
+}

@@ -1839,6 +1839,9 @@ dependencies = [
 [[package]]
 name = "bezent-health"
 version = "0.1.0"
+dependencies = [
+ "rustix",
+]
 
 [[package]]
 name = "bezent-ingress"

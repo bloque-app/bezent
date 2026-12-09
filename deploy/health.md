@@ -83,8 +83,10 @@ own check.
 ## The liveness file
 
 Each service takes an optional `health_file` in its configuration (TOML for the core and the endpoints,
-JSON for the signer). Left out, it is `/tmp/bezent-<service>.health`, which exists in the images
-and is writable by their users. A task definition that sets `readonlyRootFilesystem` must mount a
+JSON for the signer). Left out, it is `/tmp/bezent-<uid>/<service>.health`: the service creates the directory (mode 0700) in
+`/tmp`, which exists in the images and is writable by their users, and refuses one that is not a directory
+of its own user with no group or other access. Files are created with `O_NOFOLLOW` and read the same way.
+A path named in `health_file` is used as given. A task definition that sets `readonlyRootFilesystem` must mount a
 writable volume and name a path on it as `health_file`. A relative path is resolved against the configuration file's directory, like the other path fields.
 `health_file` must not be a single-file bind mount: a beat is written to a temporary file beside it and
 renamed over it, which a bind-mounted file cannot take. Mount a directory and name a file in it. The
@@ -113,3 +115,18 @@ Pass the path your task actually mounts; the ones above are the images' defaults
 `timeout` 5, `retries` 3.
 
 `startPeriod` is bounded by ECS at 300 s. See "The first start of the kreivo-endpoint" for what it has to cover there.
+
+## The request listener's idle timeout
+
+The ingress's request listener (`listen`) closes a connection that has been idle between requests for
+`idle_timeout_ms`, 650 s by default. When a load balancer sits in front of it, this value **must stay above
+the load balancer's idle timeout** (the public ALB's is planned at 600 s). If the server closes first, the
+balancer reuses a connection the server has already shut and answers sporadic 502s. Whoever raises the
+balancer's idle timeout must raise `idle_timeout_ms` with it, keeping the margin.
+
+## What `max_in_flight` counts
+
+`max_in_flight` bounds the requests the request listener runs at once, 256 by default. Every `Requester`
+route takes a permit, not only the four intake routes: query, webhook-registration and delivery reads
+spend one while they run, so cheap reads can cause `ERR-Overloaded` for deposits when they are numerous.
+Size it for all routes together.

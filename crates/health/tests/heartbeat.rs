@@ -124,10 +124,9 @@ fn a_beat_that_cannot_be_written_is_an_error_not_a_silence() {
 
 #[test]
 fn the_default_path_names_the_service_and_the_limit_is_three_intervals_and_a_pass() {
-    assert_eq!(
-        Heartbeat::default_path("core").to_str(),
-        Some("/tmp/bezent-core.health")
-    );
+    let dir = Heartbeat::default_dir();
+    assert!(dir.starts_with("/tmp") && dir.to_str().unwrap().starts_with("/tmp/bezent-"));
+    assert_eq!(Heartbeat::default_path("core"), dir.join("core.health"));
     assert_eq!(
         max_age(Duration::from_secs(10), Duration::from_secs(60)),
         Duration::from_secs(90)
@@ -169,4 +168,63 @@ fn reset_removes_the_temporary_files_a_beat_left() {
     hb.reset().unwrap();
     assert!(!path.exists());
     assert!(!path.with_file_name("leftover.1.2.tmp").exists());
+}
+
+#[test]
+fn issue_166_the_default_directory_is_private_and_the_file_is_not_world_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    let hb = Heartbeat::configured(None, &format!("test-{}", std::process::id()));
+    hb.reset().unwrap();
+    hb.beat().unwrap();
+    assert_eq!(hb.check(Duration::from_secs(30)), Ok(()));
+    let dir = Heartbeat::default_dir();
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+    let file = Heartbeat::default_path(&format!("test-{}", std::process::id()));
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o077,
+        0
+    );
+    hb.reset().unwrap();
+}
+
+#[test]
+fn issue_166_a_beat_never_follows_a_link_at_its_path_or_reads_through_one() {
+    let target = temp("link-target");
+    // A fresh, valid beat: read through the link, the check would call the service alive.
+    let fresh = |when: SystemTime| {
+        format!(
+            "{}\n",
+            when.duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        )
+    };
+    let planted = fresh(SystemTime::now());
+    std::fs::write(&target, &planted).unwrap();
+    let link = temp("link");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    // The check refuses to read through a link: the file it points at says "alive", and the check
+    // still finds no heartbeat.
+    let hb = Heartbeat::new(&link);
+    assert_eq!(
+        Heartbeat::new(&target).check(Duration::from_secs(30)),
+        Ok(()),
+        "the target alone is a fresh beat"
+    );
+    assert_eq!(
+        hb.check(Duration::from_secs(30)),
+        Err(Unhealthy::NoHeartbeat)
+    );
+    // A beat replaces the link itself and leaves its target as it was.
+    hb.beat().unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), planted);
+    assert!(
+        !std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(hb.check(Duration::from_secs(30)), Ok(()));
 }

@@ -613,6 +613,20 @@ impl ListenerBounds {
     }
 }
 
+impl ListenerBounds {
+    /// The bounds the request surface's own listener takes from the top level of the configuration
+    /// (issue #166): the same bounds as the public listener's, with defaults that leave room for
+    /// requesters that hold connections and wait on the store.
+    pub fn of_requests(config: &crate::config::Config) -> Self {
+        Self {
+            header_read_timeout: Duration::from_millis(config.header_read_timeout_ms.max(1)),
+            idle_timeout: Duration::from_millis(config.idle_timeout_ms.max(1)),
+            connection_timeout: Duration::from_millis(config.connection_timeout_ms.max(1)),
+            max_connections: config.max_http_connections.max(1),
+        }
+    }
+}
+
 /// How long a connection past its [`ListenerBounds::connection_timeout`] is given to finish once it
 /// is told to shut down; then it is dropped.
 pub const CONNECTION_GRACE: Duration = Duration::from_secs(1);

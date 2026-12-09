@@ -173,7 +173,7 @@ pub struct Config {
     #[serde(default)]
     pub statement_key: Option<String>,
     /// The liveness file the running signer rewrites and `bezent-signer health` reads (issue #61).
-    /// Left out, `/tmp/bezent-signer.health`; a task whose root file system is read-only names a
+    /// Left out, `/tmp/bezent-<uid>/signer.health`; a task whose root file system is read-only names a
     /// writable path here.
     #[serde(default)]
     pub health_file: Option<PathBuf>,
@@ -514,6 +514,9 @@ impl Config {
             ))
         })?;
         config.check_secrets()?;
+        for n in &config.networks {
+            confirm_pinned(n)?;
+        }
         bezent_store::login::statement_bound(config.statement_timeout_ms).map_err(ConfigError)?;
         Ok(config)
     }
@@ -1031,6 +1034,18 @@ pub fn confirm_store_environment(
     Ok(())
 }
 
+/// A test network is pinned to its chain id (EVM) or kept off a production genesis (Substrate)
+/// ([`bezent_store::environment::confirm_pin`]): a test name with another chain's identity is
+/// refused at start-up.
+fn confirm_pinned(n: &Network) -> Result<(), ConfigError> {
+    let genesis = n.genesis.as_deref().and_then(|g| {
+        let bytes = hex::decode(g.strip_prefix("0x").unwrap_or(g)).ok()?;
+        <[u8; 32]>::try_from(bytes.as_slice()).ok()
+    });
+    bezent_store::environment::confirm_pin(&n.id, n.chain_id, genesis.as_ref())
+        .map_err(|e| ConfigError(format!("{e} (REQ-KY-6)")))
+}
+
 /// A decimal count of minor units (`INV-11`): digits only, at most `u128::MAX`.
 pub fn parse_minor_units(text: &str) -> Option<u128> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
@@ -1049,6 +1064,39 @@ mod secret_tests {
             serde_json::from_str(include_str!("../fixtures/signer.json")).unwrap();
         edit(&mut json);
         Config::parse(json.to_string().as_bytes())
+    }
+
+    #[test]
+    fn issue_166_a_test_network_name_is_pinned_to_its_chain_id_or_refused_at_start_up() {
+        // The published fixture declares polygon-amoy at 80002.
+        assert!(parse(|_| {}).is_ok());
+        let err = parse(|j| {
+            let net = j["networks"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|n| n["id"] == "polygon-amoy")
+                .unwrap();
+            net["chain_id"] = 137.into();
+        })
+        .unwrap_err();
+        assert!(err.0.contains("pinned to chain id 80002, not 137"), "{err}");
+        // A test Kreivo network never carries the production genesis.
+        let err = parse(|j| {
+            let net = j["networks"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|n| n["id"] == "kreivo-local")
+                .unwrap();
+            net["genesis"] = format!(
+                "0x{}",
+                "c710a5f16adc17bcd212cff0aedcbf1c1212a043cdc0fb2dcba861efe5305b01"
+            )
+            .into();
+        })
+        .unwrap_err();
+        assert!(err.0.contains("genesis of a production network"), "{err}");
     }
 
     #[test]
