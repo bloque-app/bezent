@@ -355,10 +355,11 @@ async fn req_st_8_a_withdrawal_is_read_by_its_redemption_and_carries_nothing_a_r
     let ingress = Ingress::new(&pool).await;
     let route = public(&pool, 8).await;
     withdrawal(&pool, 9).await;
+    // A century out, so the wall-clock expiry check (REQ-LM-2) never lapses on this fixture.
     let extras = json!({
         "request_reference": "alpha-extras-1",
         "redemption_reference": REDEMPTION,
-        "expires_at": "2026-12-01T00:00:00Z",
+        "expires_at": "2126-12-01T00:00:00Z",
     });
     let (status, answer) = ingress.post("/v0/withdrawals/extras", ALPHA, &extras).await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
@@ -387,7 +388,7 @@ async fn req_st_8_a_withdrawal_is_read_by_its_redemption_and_carries_nothing_a_r
     words(answer, &mut all);
     for absent in [
         "alpha-extras-1",
-        "2026-12-01",
+        "2126-12-01",
         "expires_at",
         "alpha",
         ORIGIN_ADDRESS,
