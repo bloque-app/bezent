@@ -42,5 +42,5 @@ mod query;
 mod refs;
 pub mod webhooks;
 
-pub use app::{App, Limits, connect, router, run, serve};
+pub use app::{App, Limits, connect, router, router_with, run, serve};
 pub use config::Config;

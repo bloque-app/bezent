@@ -194,7 +194,7 @@ pub struct Config {
     pub signer: SignerConfig,
     /// The liveness file the running endpoint rewrites after each pass that reached the head of the
     /// network it observes and `bezent-kreivo-endpoint health` reads (issue #61). Left out,
-    /// `/tmp/bezent-kreivo-endpoint.health`; a task whose root file system is read-only names a writable path here.
+    /// `/tmp/bezent-<uid>/kreivo-endpoint.health`; a task whose root file system is read-only names a writable path here.
     #[serde(default)]
     pub health_file: Option<PathBuf>,
 }

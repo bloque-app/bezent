@@ -283,3 +283,45 @@ async fn ac_g1_3_a_route_at_capacity_refuses_with_overloaded_and_records_nothing
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(answer["state"], "Accepted");
 }
+
+/// Issue #166: the permit is taken before the credential is looked up, so a caller that cannot be
+/// authenticated is bounded by the same in-flight limit as any request: with every permit held, an
+/// unknown credential is refused `ERR-Overloaded` without a store query, and it is `401` once a
+/// permit is free.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn issue_166_the_permit_is_taken_before_the_credential_is_looked_up(pool: PgPool) {
+    let ingress = Ingress::new(&pool).await;
+    let permits = ingress.app.intake_permits();
+    let whole = permits.available_permits();
+    let held = permits
+        .clone()
+        .acquire_many_owned(u32::try_from(whole).unwrap())
+        .await
+        .unwrap();
+    // Closing the store's pool would turn a lookup into a 500: the refusal comes before it.
+    let (status, answer) = ingress
+        .call(
+            "GET",
+            "/v0/routes",
+            Some("nobody-k1.not-a-secret-0123456789"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer["error"], "ERR-Overloaded");
+    drop(held);
+
+    let (status, _) = ingress
+        .call(
+            "GET",
+            "/v0/routes",
+            Some("nobody-k1.not-a-secret-0123456789"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // The permit of a finished request is back: a valid one is served, and the bound is whole.
+    let (status, _) = ingress.call("GET", "/v0/routes", Some(ALPHA), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(permits.available_permits(), whole);
+}

@@ -13,6 +13,7 @@ use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use sha2::{Digest, Sha256};
+use tokio::sync::OwnedSemaphorePermit;
 
 /// A kind of request a requester may be granted (`REQ-PN-2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,12 +40,16 @@ impl Grant {
     }
 }
 
-/// An authenticated requester and its grants.
-#[derive(Clone, Debug)]
+/// An authenticated requester and its grants. It holds one of the intake's in-flight permits, taken
+/// before its credential was looked up in the store, until the request ends: a caller that cannot
+/// be authenticated costs one permit's worth of store work, never more than the bound allows
+/// (`REQ-LM-4`).
+#[derive(Debug)]
 pub struct Requester {
     /// Its name; every request records it (`REQ-PN-1`).
     pub name: String,
     grants: Vec<String>,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl Requester {
@@ -73,6 +78,9 @@ impl FromRequestParts<App> for Requester {
             return Err(ApiError::Unauthenticated);
         }
 
+        // The permit comes first: the lookup below is a store query, and it is the caller's whether
+        // or not the credential turns out to be one.
+        let permit = app.permit()?;
         let row: Option<(String, Vec<u8>, Vec<String>)> = sqlx::query_as(
             "SELECT c.requester, c.secret_sha256, \
                     COALESCE(array_agg(g.grant_kind) FILTER (WHERE g.grant_kind IS NOT NULL), '{}') \
@@ -87,9 +95,11 @@ impl FromRequestParts<App> for Requester {
 
         let presented = Sha256::digest(secret.as_bytes());
         match row {
-            Some((name, stored, grants)) if same_digest(&stored, &presented) => {
-                Ok(Requester { name, grants })
-            }
+            Some((name, stored, grants)) if same_digest(&stored, &presented) => Ok(Requester {
+                name,
+                grants,
+                _permit: permit,
+            }),
             _ => Err(ApiError::Unauthenticated),
         }
     }

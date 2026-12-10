@@ -100,3 +100,188 @@ fn t_002_01_the_committed_openapi_document_is_generated_from_the_code() {
          `cargo run -p bezent-ingress -- openapi > services/ingress/openapi.json`"
     );
 }
+
+/// Issue #166: the request surface's listener is bounded like the public one: a head that never
+/// finishes is closed after the header-read timeout, and a connection beyond the bound is answered
+/// `ERR-Overloaded` and closed.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn issue_166_the_request_listener_bounds_slow_heads_and_connections(pool: PgPool) {
+    use std::time::Duration;
+    seed(&pool).await;
+    let app = App::new(
+        service_pool(&pool).await,
+        Limits {
+            max_in_flight: 4,
+            log_page: 10,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let bounds = bezent_ingress::public::ListenerBounds {
+        header_read_timeout: Duration::from_millis(300),
+        idle_timeout: Duration::from_secs(60),
+        connection_timeout: Duration::from_secs(30),
+        max_connections: 2,
+    };
+    let router = bezent_ingress::router_with(app, Duration::from_secs(5));
+    let server = tokio::spawn(bezent_ingress::public::serve(
+        listener, router, bounds, stopped,
+    ));
+
+    // A head that never finishes is closed, not held.
+    let mut slow = TcpStream::connect(address).await.unwrap();
+    slow.write_all(b"GET /health HTTP/1.1\r\nhost: x\r\n")
+        .await
+        .unwrap();
+    let mut rest = String::new();
+    let started = std::time::Instant::now();
+    let _ = tokio::time::timeout(Duration::from_secs(10), slow.read_to_string(&mut rest)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the head was held"
+    );
+
+    // Two connections held open fill the bound; a third is refused.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut c = TcpStream::connect(address).await.unwrap();
+        c.write_all(b"GET /health HTTP/1.1\r\nhost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buffer = [0u8; 1024];
+        let n = c.read(&mut buffer).await.unwrap();
+        assert!(buffer[..n].starts_with(b"HTTP/1.1 200"));
+        held.push(c);
+    }
+    let mut third = TcpStream::connect(address).await.unwrap();
+    third
+        .write_all(b"GET /health HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut got = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), third.read_to_string(&mut got)).await;
+    assert!(got.starts_with("HTTP/1.1 503"), "{got}");
+
+    drop(held);
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("the listener stops")
+        .unwrap()
+        .unwrap();
+}
+
+/// Issue #166, through the real entry point: `serve` itself puts the configured bounds on the
+/// request surface's listener (not `public::serve` handed bounds by the test, and not a plain
+/// `axum::serve`) and the configured request timeout on its router. A request whose handler is held
+/// up by the store is answered `ERR-Overloaded` at `request_timeout_ms`, a head that never finishes
+/// is closed at `header_read_timeout_ms`, and a connection beyond `max_http_connections` is refused.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn issue_166_serve_bounds_its_listener_and_its_requests_from_the_configuration(pool: PgPool) {
+    use std::time::{Duration, Instant};
+    seed(&pool).await;
+    ingress_pool(&pool).await.close().await;
+    let o = pool.connect_options();
+    // A free port: `serve` binds the address it is given, and the test needs to know it.
+    let address = {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        probe.local_addr().unwrap()
+    };
+    let url = format!(
+        "postgres://ingress_tests_{}:{LOGIN_PASSWORD}@{}:{}/{}",
+        bezent_store::INGRESS_ROLE,
+        o.get_host(),
+        o.get_port(),
+        o.get_database().unwrap()
+    );
+    let config: bezent_ingress::Config = toml::from_str(&format!(
+        "listen = \"{address}\"\ndatabase_url = \"{url}\"\nmax_connections = 4\n\
+         request_timeout_ms = 400\nheader_read_timeout_ms = 400\nmax_http_connections = 2\n"
+    ))
+    .unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(bezent_ingress::serve(config, async {
+        let _ = stopped.await;
+    }));
+    let mut up = false;
+    for _ in 0..100 {
+        if TcpStream::connect(address).await.is_ok() {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(up, "serve never listened on {address}");
+
+    // The request timeout: a read the store holds up (the table is locked, and the statement bound
+    // is 30 s) is answered `ERR-Overloaded` at the configured 400 ms, not when the store lets go.
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE routes IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "GET /v0/routes HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {ALPHA}\r\n\
+         connection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    let started = Instant::now();
+    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_string(&mut answer)).await;
+    let took = started.elapsed();
+    lock.rollback().await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+    assert!(answer.contains("ERR-Overloaded"), "{answer}");
+    assert!(
+        took < Duration::from_secs(5),
+        "the request was held {took:?}"
+    );
+
+    // The header-read bound: a head that never finishes is closed at the configured 400 ms.
+    let mut slow = TcpStream::connect(address).await.unwrap();
+    slow.write_all(b"GET /health HTTP/1.1\r\nhost: x\r\n")
+        .await
+        .unwrap();
+    let mut rest = String::new();
+    let started = Instant::now();
+    let closed = tokio::time::timeout(Duration::from_secs(5), slow.read_to_string(&mut rest)).await;
+    assert!(
+        closed.is_ok(),
+        "the head was held past the configured bound"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the head was held"
+    );
+
+    // The connection bound: two held open, a third is answered `ERR-Overloaded` and closed.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut c = TcpStream::connect(address).await.unwrap();
+        c.write_all(b"GET /health HTTP/1.1\r\nhost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buffer = [0u8; 1024];
+        let n = c.read(&mut buffer).await.unwrap();
+        assert!(buffer[..n].starts_with(b"HTTP/1.1 200"));
+        held.push(c);
+    }
+    let mut third = TcpStream::connect(address).await.unwrap();
+    third
+        .write_all(b"GET /health HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut got = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), third.read_to_string(&mut got)).await;
+    assert!(got.starts_with("HTTP/1.1 503"), "{got}");
+
+    drop(held);
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), server)
+        .await
+        .expect("serve stops")
+        .unwrap()
+        .expect("it stops cleanly");
+}
