@@ -47,14 +47,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Before npm ci, so the licence checks see the repository and not node_modules/.
       - name: SPDX headers
         working-directory: .
         run: python3 tools/oss/spdx.py --check
       - name: REUSE compliance
-        uses: fsfe/reuse-action@v5
-      - uses: actions/setup-node@v4
+        uses: fsfe/reuse-action@bb774aa972c2a89ff34781233d275075cbddf542 # v5.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: apps/bridge/package.json
           cache: npm
@@ -77,9 +77,9 @@ jobs:
       BRIDGE_DEPLOYMENT: ${{ matrix.deployment }}
       BRIDGE_REVISION: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # No dependency cache: each build installs from the lock file alone.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: apps/bridge/package.json
       - run: echo "BRIDGE_DEPLOYMENT=$BRIDGE_DEPLOYMENT BRIDGE_REVISION=$BRIDGE_REVISION" && node --version && npm --version
@@ -88,7 +88,7 @@ jobs:
       # Every file's SHA-256 and the bundle's, in the log, so a rebuild can be compared file by file.
       - name: Bundle hash
         run: node scripts/hash.mjs dist "dist.SHA256SUMS"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bridge-${{ matrix.deployment }}-${{ matrix.run }}
           path: |
@@ -110,11 +110,11 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: bridge-${{ matrix.deployment }}-first
           path: first
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: bridge-${{ matrix.deployment }}-second
           path: second
@@ -136,7 +136,7 @@ jobs:
             tail -n 1 first/dist.SHA256SUMS
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bridge-${{ matrix.deployment }}
           path: first/

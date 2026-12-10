@@ -10,7 +10,7 @@ export default tseslint.config(
   {
     // Node scripts run at build time, never in the page.
     files: ['scripts/**/*.mjs'],
-    languageOptions: { globals: { process: 'readonly', console: 'readonly', Buffer: 'readonly' } },
+    languageOptions: { globals: { process: 'readonly', console: 'readonly', Buffer: 'readonly', fetch: 'readonly', URL: 'readonly' } },
   },
   {
     rules: {
