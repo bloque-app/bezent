@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use alloy::primitives::{Address, B256, Bytes, U256, keccak256};
 
-use super::{At, Call, CallError, Header, Log, LogQuery, Receipt, Rpc, RpcError, Tx};
+use super::{At, Call, CallError, Fault, Header, Log, LogQuery, Receipt, Rpc, RpcError, Tx};
 
 #[derive(Clone, Debug, Default)]
 struct State {
@@ -30,6 +30,14 @@ struct State {
     priority_fee: u128,
     sent: Vec<Vec<u8>>,
     fail_logs: Option<String>,
+    /// Whether an `eth_getLogs` that names no contract never answers.
+    hang_unaddressed_logs: bool,
+    /// The most logs one `eth_getLogs` answers; more fail the query, as a provider's cap does.
+    max_logs: Option<usize>,
+    /// An `eth_getLogs` over more blocks than this fails with that error: a provider that cannot
+    /// answer a heavy range and says so with a timeout, a 5xx or words of its own, or one that
+    /// refuses it whatever its size (a failed connection, a rate limit).
+    fail_wide_logs: Option<(u64, RpcError)>,
     fail_all: Option<String>,
     fail_balance: Option<String>,
     /// The next reads of `eth_call` and `eth_getBalance` that fail, and with what.
@@ -189,6 +197,36 @@ impl MockChain {
         self.state().fail_logs = reason.map(str::to_owned);
     }
 
+    /// Every `eth_getLogs` that names no contract never answers while `hang` is set (a provider
+    /// that hangs on the broad query an attacker's logs make slow); the others answer.
+    pub fn hang_unaddressed_logs(&self, hang: bool) {
+        self.state().hang_unaddressed_logs = hang;
+    }
+
+    /// Every `eth_getLogs` answering more than `cap` logs fails, as a provider's result cap does;
+    /// `None` lifts the cap.
+    pub fn max_logs(&self, cap: Option<usize>) {
+        self.state().max_logs = cap;
+    }
+
+    /// Every `eth_getLogs` over more than `blocks` blocks fails with `reason` until cleared (a
+    /// provider that cannot answer a heavy range, GHSA-36gm-47hq-pfx7 final review H1).
+    pub fn fail_wide_logs(&self, wide: Option<(u64, &str)>) {
+        self.fail_wide_logs_as(wide.map(|(blocks, reason)| (blocks, reason, Fault::Other)));
+    }
+
+    /// As [`Self::fail_wide_logs`], with the failure's kind as the transport would see it
+    /// (GHSA-36gm-47hq-pfx7, final review C): the text alone never makes a rate limit.
+    pub fn fail_wide_logs_as(&self, wide: Option<(u64, &str, Fault)>) {
+        self.state().fail_wide_logs =
+            wide.map(|(blocks, reason, fault)| (blocks, RpcError(reason.to_owned(), fault)));
+    }
+
+    /// What `eth_maxPriorityFeePerGas` answers.
+    pub fn set_priority_fee(&self, fee: u128) {
+        self.state().priority_fee = fee;
+    }
+
     /// Every `eth_getBalance` fails with `reason` until cleared; no other read does.
     pub fn fail_balance(&self, reason: Option<&str>) {
         self.state().fail_balance = reason.map(str::to_owned);
@@ -215,7 +253,7 @@ impl MockChain {
         if n > 1 {
             s.fail_next_reads = Some((n - 1, reason.clone()));
         }
-        Some(RpcError(reason))
+        Some(RpcError::new(reason))
     }
 
     /// Every read fails with `reason` until cleared.
@@ -273,7 +311,7 @@ impl MockChain {
 
     fn check(&self) -> Result<(), RpcError> {
         match &self.state().fail_all {
-            Some(r) => Err(RpcError(r.clone())),
+            Some(r) => Err(RpcError::new(r.clone())),
             None => Ok(()),
         }
     }
@@ -350,15 +388,31 @@ impl Rpc for MockRpc {
 
     async fn logs(&self, q: &LogQuery) -> Result<Vec<Log>, RpcError> {
         self.chain.check()?;
+        let hang = self.chain.state().hang_unaddressed_logs;
+        if hang && q.address.is_empty() {
+            std::future::pending::<()>().await;
+        }
         let mut s = self.chain.state();
         if let Some(r) = &s.fail_logs {
-            return Err(RpcError(r.clone()));
+            return Err(RpcError::new(r.clone()));
+        }
+        if let Some((_, r)) = s
+            .fail_wide_logs
+            .as_ref()
+            .filter(|(blocks, _)| q.to.saturating_sub(q.from) + 1 > *blocks)
+        {
+            return Err(r.clone());
         }
         if let Some(by) = s.finalize_on_logs {
             let top = s.headers.last_key_value().map_or(0, |(n, _)| *n);
             s.finalized = (s.finalized + by).min(top);
         }
         let mut out: Vec<Log> = s.logs.iter().filter(|l| q.matches(l)).cloned().collect();
+        if let Some(cap) = s.max_logs.filter(|cap| out.len() > *cap) {
+            return Err(RpcError::new(format!(
+                "query returned more than {cap} results"
+            )));
+        }
         out.sort();
         Ok(out)
     }
@@ -368,7 +422,7 @@ impl Rpc for MockRpc {
         let n = self
             .chain
             .number(at)
-            .ok_or_else(|| RpcError("no such block".into()))?;
+            .ok_or_else(|| RpcError::new("no such block"))?;
         let s = self.chain.state();
         Ok(s.nonces
             .get(&address)
@@ -387,7 +441,7 @@ impl Rpc for MockRpc {
             std::future::pending::<()>().await;
         }
         if let Some(reason) = self.chain.state().fail_balance.clone() {
-            return Err(RpcError(reason));
+            return Err(RpcError::new(reason));
         }
         if let Some(e) = self.chain.take_failed_read() {
             return Err(e);
@@ -412,6 +466,19 @@ impl Rpc for MockRpc {
     async fn receipt(&self, hash: B256) -> Result<Option<Receipt>, RpcError> {
         self.chain.check()?;
         Ok(self.chain.state().receipts.get(&hash).copied())
+    }
+
+    async fn receipt_logs(&self, hash: B256) -> Result<Option<Vec<Log>>, RpcError> {
+        self.chain.check()?;
+        let s = self.chain.state();
+        let mut out: Vec<Log> = s
+            .logs
+            .iter()
+            .filter(|l| l.tx_hash == hash)
+            .cloned()
+            .collect();
+        out.sort();
+        Ok((!out.is_empty()).then_some(out))
     }
 
     async fn code(&self, address: Address, _at: At) -> Result<Bytes, RpcError> {
@@ -440,7 +507,7 @@ impl Rpc for MockRpc {
             // A `balanceOf` no test set answers nothing, as a node does for an address with no
             // code: the reading is unknown at once, never a provider failure retried (#154).
             None if call.data.starts_with(&crate::reserve::BALANCE_OF) => Ok(Bytes::new()),
-            None => Err(CallError::Rpc(RpcError("no call result".into()))),
+            None => Err(CallError::Rpc(RpcError::new("no call result"))),
         }
     }
 
@@ -465,7 +532,7 @@ impl Rpc for MockRpc {
                 self.chain.state().sent.push(bytes.to_vec());
                 Ok(keccak256([bytes, b"other"].concat()))
             }
-            Send::Fail => Err(RpcError(format!("{}: refused the send", self.name))),
+            Send::Fail => Err(RpcError::new(format!("{}: refused the send", self.name))),
             Send::Hang => std::future::pending().await,
         }
     }

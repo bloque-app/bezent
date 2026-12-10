@@ -30,7 +30,8 @@ use std::time::Duration;
 use bezent_evm_endpoint::broadcast::Broadcast;
 use bezent_evm_endpoint::config::Config;
 use bezent_evm_endpoint::network::{self, Identity};
-use bezent_evm_endpoint::observe::{Follower, Step, Watch};
+use bezent_evm_endpoint::observe::{Follower, Memory, OTHER_READ_LIMIT, Watch};
+use bezent_evm_endpoint::pass::OtherBounds;
 use bezent_evm_endpoint::proof::Prover;
 use bezent_evm_endpoint::rpc::{Http, Rpc};
 use bezent_evm_endpoint::submit::{GasBounds, Lane, SignerLink, Submitter};
@@ -196,6 +197,8 @@ async fn run(config: Config) -> Result<(), String> {
     // Whether the pass before failed (the store, the prover): while it did, a walk's progress is not
     // health. False at start, so a first backlog walk beats.
     let mut last_pass_failed = false;
+    // What the follower keeps from one pass to the next (GHSA-36gm-47hq-pfx7).
+    let memory = Memory::default();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -225,6 +228,7 @@ async fn run(config: Config) -> Result<(), String> {
             start_block: config.start_block,
             max_range: config.max_range,
             max_ranges_per_step: config.max_ranges_per_step,
+            memory: &memory,
         };
         let submitter = Submitter {
             pair: &pair,
@@ -241,6 +245,7 @@ async fn run(config: Config) -> Result<(), String> {
                 max_gas: config.gas.max_gas,
                 max_fee: checked.max_fee_per_gas,
                 margin_percent: config.gas.margin_percent,
+                fees: checked.fee_policy,
             },
         };
         let prover = Prover {
@@ -250,48 +255,25 @@ async fn run(config: Config) -> Result<(), String> {
             lane: &lane,
             contracts: checked.contracts,
         };
-        let result: Result<(bool, bool), sqlx::Error> = async {
-            let mut provider_failed = false;
-            let caught_up = loop {
-                match follower.step().await? {
-                    Step::Read { .. } => {
-                        // A walk that moves is healthy (issue #61): blocks were read and recorded,
-                        // so the follower advanced and the store answered, unless the pass before
-                        // failed. A stuck one never gets here and goes stale.
-                        if !failed_before {
-                            bezent_evm_endpoint::health::beat(&heartbeat);
-                        }
-                    }
-                    Step::CaughtUp { .. } => break true,
-                    other => {
-                        tracing::warn!(?other, "the follower stopped");
-                        // A gap or no final point: a provider of this pair failed or the two
-                        // disagreed (`DEC-12`); the next pass reads through another pair.
-                        provider_failed = true;
-                        break false;
-                    }
-                }
-            };
-            for id in submitter.orders_to_prepare().await? {
-                let outcome = submitter.prepare(id).await?;
-                tracing::info!(order = id, ?outcome, "prepared");
-                // Work done at the head is progress too, and a pass can take long (issue #61).
-                if caught_up && !failed_before {
+        let result = bezent_evm_endpoint::pass::run(
+            &follower,
+            &submitter,
+            &prover,
+            OtherBounds {
+                budget: Duration::from_millis(config.other_budget_ms),
+                read_limit: OTHER_READ_LIMIT,
+                max_tries: config.other_gap_max_tries,
+            },
+            // Progress beats the health check unless the pass before failed: while it did, a
+            // walk's progress is not health (issue #61).
+            || {
+                if !failed_before {
                     bezent_evm_endpoint::health::beat(&heartbeat);
                 }
-            }
-            for id in submitter.intents_to_sign().await? {
-                let outcome = submitter.sign_and_submit(id).await?;
-                tracing::info!(intent = id, ?outcome, "signed");
-                if caught_up && !failed_before {
-                    bezent_evm_endpoint::health::beat(&heartbeat);
-                }
-            }
-            submitter.resend().await?;
-            prover.step().await?;
-            Ok((caught_up, provider_failed))
-        }
-        .await;
+            },
+        )
+        .await
+        .map(|r| (r.caught_up, r.provider_failed));
         last_pass_failed = result.is_err();
         match result {
             // Healthy: at the final point both providers agree on, and the store answered all

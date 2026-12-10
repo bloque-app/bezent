@@ -48,6 +48,16 @@ public_key = "0x03004e2f089c3047254276416ceb82edb14d8488116ae456969eb3f2d974b862
 [gas]
 max_gas = 500000
 max_fee_per_gas = "3000000000000"
+# GHSA-36gm-47hq-pfx7: the priority fee's bounds. Polygon Amoy's validators take no tip below 25 gwei
+# (Polygon's gas station documentation: "a minimum priority fee of 25 gwei is required";
+# https://docs.polygon.technology/tools/gas/polygon-gas-station/). The tip is the lower of the two
+# providers', at most four times the base fee and never below the floor; two providers whose tips
+# differ by more than 100 gwei once clamped are unknown, and nothing is prepared on that pass (honest
+# Polygon providers often differ by more than 25 gwei under load; the floor and the multiple already
+# bound the tip on both sides, so the tolerance only catches a provider far off; final review L1).
+min_priority_fee_per_gas = "25000000000"
+priority_fee_base_multiple = 4
+priority_fee_tolerance = "100000000000"
 
 [signer]
 socket = "/run/bezent-signer/signer.sock"

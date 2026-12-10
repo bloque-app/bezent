@@ -19,25 +19,67 @@
 //!
 //! **Contiguous ranges** (`REQ-OB-3`, `AC-D2.3`): each step reads from the watermark to the final
 //! point in ranges of at most `max_range` blocks, and records each range with its observations in
-//! one transaction. A range that cannot be read (a provider's error, the providers disagreeing on
-//! its logs or its hashes, a removed log) is recorded as a **gap** and the step stops there; the
-//! next step reads it again, which is how the gap is filled from history. The store refuses a read
-//! range that starts past the watermark, so nothing moves past a gap.
+//! one transaction. A range that fails is read again in halves, down to one block, whatever the
+//! failure, unless no connection to a provider could be made or a provider limits the rate
+//! ([`Fault::size_cannot_help`], told by the transport's kind of failure, never by its text): a
+//! provider that cannot answer a heavy range answers with a cap, a timeout, a 5xx or words of its
+//! own, and only halving tells them apart (GHSA-36gm-47hq-pfx7, final review H1, C). Each halving
+//! ends the step ([`Step::Narrowed`]) and the next step goes on at the halved size, which
+//! [`Memory`] keeps from pass to pass; [`GROW_AFTER`] ranges read in a row at one size double it,
+//! back up to `max_range`, so a flood that fails every range wider than some size has the walk
+//! settle at or under it instead of failing every other read (final review B). So a range that
+//! fails costs at most `halvings(max_range)` more reads (7 at 100 blocks) before it is read or is
+//! one block. A block that cannot be read alone, and a range no provider could be connected to, is
+//! recorded as a **gap**, and the step stops there; the next step reads it again, which is how the
+//! gap is filled from history. A range refused [`REFUSALS_BEFORE_HALVING`] times in a row at the
+//! same block (a failed connection, a rate limit) is still a gap, but the next try reads it at
+//! half the size, so no kind of failure holds the walk at one size for good (final review C). The
+//! store refuses a read range that starts past the watermark, so nothing moves past a gap.
+//!
+//! **Only what no stranger can multiply holds the watermark** (GHSA-36gm-47hq-pfx7): the queries
+//! the watermark waits for name their contracts, the admitted origin tokens and the admitted
+//! convertibles (their `Transfer`s to and from the vault), the directing contracts and the admitted
+//! tokens (`Directed`, `Upgraded`). The emitter is anyone's to call, so its `Reference`s are taken
+//! there only from the receipts of the transactions in which the vault sent a token, which is all a
+//! payout's pairing (`INV-14`) and a proof (F-009 NOTES 13) look at. The vault's `Transfer`s **out**
+//! are read for every token ever admitted on the network (`admitted_token_history`, migration
+//! 0152), not only those admitted now, so a token since removed still keeps a payout's proof
+//! unknown when the vault moved it beside the payout's reference (S1). Only the receipt's
+//! references and the vault's transfers out of those tokens are compared between the providers.
+//!
+//! **Other tokens** (`REQ-IN-6`): a token that is not watched still reaches the vault, and is an
+//! unassociated arrival a refund may name. Its `Transfer`s to the vault (not those of nothing; of any
+//! token, for a token declared since the walk read the block left its arrival to this stream, and
+//! the coordinate dedupe skips what the walk recorded, review rw-36gm F1), and
+//! the emitter's bare `Reference`s, are read by a stream of their own, up to the watermark and
+//! never past it, recorded in `other_token_ranges` (migration 0152), never in `observation_ranges`.
+//! A range it cannot read is a gap there, which it passes and tries again an hour later, at most
+//! one gap a pass; a gap of more than one block that fails again is split in two halves, each a
+//! gap of its own (final review L2), and a one-block gap is tried until its declared number of
+//! tries is spent; then it is given up and recorded as a read anomaly a person sees
+//! (`ops_observables()`). Nothing in it holds the watermark, an arrival of an admitted token, or a
+//! proof. The stream is not part of [`Follower::step`]: the loop runs it
+//! ([`Follower::step_other`]) after the payouts and the proofs, and only in a pass that reached the
+//! final point (final review A). Its budget is a time after which
+//! it starts no read; a read already started runs to its end or to [`OtherBounds::read_limit`], and
+//! either way is recorded, as a range read or as a gap's try (final review M1). How far it lags the
+//! watermark is `ops_observables()`'s `other_token_lag_blocks`. A `Transfer` from the vault of a
+//! token never admitted is not read: bezent never moves one, and anyone can emit one.
 //!
 //! **What is observed** (one observation per log, at its coordinate, recorded once, `INV-10`):
 //!
 //! | Event | Log | Meaning |
 //! |---|---|---|
 //! | `Arrival` | an admitted origin token's `Transfer` into the vault | waits unassociated until a deposit names it (`REQ-IN-3`) |
-//! | `Conversion` | the origin token's `Transfer` into the vault from a declared pool, in a transaction where the vault paid that pool's convertible | the converted output, with both amounts (`REQ-CV-2`) |
+//! | `Conversion` | the origin token's `Transfer` into the vault from a declared pool, in a transaction where the vault paid that pool's convertible, amount above zero | the converted output, with both amounts (`REQ-CV-2`) |
 //! | `ConversionInput` | the vault's `Transfer` of a convertible to its declared pool, in such a transaction | the conversion's input |
 //! | `ConvertibleArrival` | an admitted convertible's `Transfer` into the vault | itemised, never reserve (`REQ-CV-4`) |
-//! | `OtherArrival` | any other token's `Transfer` into the vault | unassociated, with an owner (`REQ-IN-6`) |
+//! | `OtherArrival` | any other token's `Transfer` into the vault, amount above zero (read apart: "Other tokens") | unassociated, with an owner (`REQ-IN-6`) |
 //! | `DirectedArrival` | an admitted origin token's `Transfer` into the vault, **immediately** followed in the same transaction by a declared directing contract's `Directed` log naming the same sender and amount (F-018, `AC-A6.6`) | one observation at the `Transfer`'s coordinate, never also an `Arrival`; sender, amount, and in the detail the issuing network's recipient and the refund address the caller named (`d-refund-dest-swaps`) |
 //! | `UnpairedDirection` | a declared directing contract's `Directed` log with no such `Transfer` before it | an anomaly: recorded at the log, never an arrival, never bindable |
 //! | `TokenUpgraded` | an admitted origin token's `Upgraded(address)` (EIP-1967): its implementation changed (F-018, T-018-11) | recorded at the log with the token and the new implementation, never a movement, never bindable; the core pages it |
 //! | `Payout` | the vault's `Transfer` of an origin token, amount above zero, to an address that is not the vault, **immediately** followed in the same transaction by the emitter's `Reference` | a payout leg: reference, token, amount, sender and recipient from the transfer (`INV-14`, `AC-C1.3`; F-008 NOTES) |
-//! | `Outflow`, `ZeroTransfer`, `SelfTransfer` | any other `Transfer` out of the vault | never a payout; a self transfer has no `recipient` column (it is in the detail), so no deposit can bind it |
+//! | `Outflow`, `ZeroTransfer`, `SelfTransfer` | any other `Transfer` out of the vault; a `ZeroTransfer` also a watched token's `Transfer` of nothing into the vault (F-009 NOTES, N4) | never a payout, never an arrival; a self transfer and a zero transfer have no `recipient` column (it is in the detail), so no deposit can bind them |
 //! | `UnpairedReference` | an emitter's `Reference` not paired as above (a bare emit) | never a payout |
 //! | `UndecodedTransfer` | a `Transfer` topic at the vault that is not an ERC-20 transfer | recorded, never a movement |
 //!
@@ -46,7 +88,11 @@
 //! domain (`u128`) is recorded with no amount and its text in the detail, for the same reason. The
 //! endpoint decides nothing: it writes no transfer state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use alloy::primitives::{Address, B256, U256};
 use serde_json::{Value, json};
@@ -57,7 +103,7 @@ use crate::fee;
 use crate::network::Declarations;
 use crate::pair::{Pair, Read};
 use crate::reserve;
-use crate::rpc::{Header, Log, LogQuery, Rpc};
+use crate::rpc::{Fault, Header, Log, LogQuery, REQUEST_TIMEOUT, Rpc};
 use crate::store::{self, Head, hex0x, i64_of};
 
 /// One observation to record.
@@ -140,6 +186,21 @@ fn amount_text(v: U256) -> Option<String> {
 }
 
 impl Watch<'_> {
+    /// The tokens the watermark reads the `Transfer`s of: the admitted origin tokens and the
+    /// admitted convertibles, sorted. Any other token's are read apart ([`Follower::step`]).
+    pub fn watched_tokens(&self) -> Vec<Address> {
+        let mut tokens: Vec<Address> = self
+            .declarations
+            .tokens
+            .keys()
+            .copied()
+            .chain(self.convertibles.iter().map(|(t, _)| *t))
+            .collect();
+        tokens.sort();
+        tokens.dedup();
+        tokens
+    }
+
     fn pool_of(&self, convertible: Address) -> Option<Address> {
         self.convertibles
             .iter()
@@ -157,13 +218,16 @@ impl Watch<'_> {
                     .flatten()
             })
             .collect();
-        // The pools this transaction paid a convertible to, and the convertibles they took.
+        // The pools this transaction paid a convertible to, and the convertibles they took. A
+        // payment of nothing is none: anyone can make the vault's token emit a `transferFrom` of
+        // zero, and it would make a donation from the pool look like a conversion's output
+        // (GHSA-36gm-47hq-pfx7).
         let paid: Vec<(Address, Address)> = logs
             .iter()
             .zip(&transfers)
             .filter_map(|(l, t)| {
-                let (from, to, _) = (*t)?;
-                (from == self.vault && self.pool_of(l.address) == Some(to))
+                let (from, to, value) = (*t)?;
+                (from == self.vault && !value.is_zero() && self.pool_of(l.address) == Some(to))
                     .then_some((to, l.address))
             })
             .collect();
@@ -349,6 +413,13 @@ impl Watch<'_> {
                 o.recipient = None;
                 o.detail["to"] = json!(spell(self, to));
                 "SelfTransfer"
+            } else if to == self.vault && value.is_zero() {
+                // Nothing arrived either (F-009 NOTES, N4): anyone can make a token emit a
+                // `Transfer` of zero to the vault. Never an arrival, and, as a self transfer, no
+                // `recipient` column, so no deposit or refund can bind it.
+                o.recipient = None;
+                o.detail["to"] = json!(spell(self, to));
+                "ZeroTransfer"
             } else if to == self.vault {
                 if let Some(&(d, recipient, refund)) = pair_of.get(&i) {
                     // F-018: a directed arrival, at this transfer's coordinate, and not an
@@ -428,6 +499,18 @@ pub enum Step {
         /// Observations recorded.
         observations: usize,
     },
+    /// The range from `at` failed for a reason a smaller range may not have (anything but a failed
+    /// connection or a rate limit): nothing was recorded for it, and the next step reads from `at`
+    /// in ranges of `size` blocks (GHSA-36gm-47hq-pfx7). The walk is moving: it is one block at
+    /// most `halvings(max_range)` such steps later.
+    Narrowed {
+        /// The range's first block, the watermark's next.
+        at: u64,
+        /// The size the next step reads, at least 1.
+        size: u64,
+        /// Why the range failed.
+        reason: String,
+    },
     /// Blocks `first` to `last` could not be read: a visible gap, after whatever was read before.
     Gap {
         /// First block of the gap.
@@ -440,6 +523,178 @@ pub enum Step {
     /// No final point both providers agree on: nothing was recorded (`DEC-12`).
     Unavailable(String),
 }
+
+/// Why a range could not be read, and whether reading it again in halves may help.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// The reason, recorded with a gap.
+    pub reason: String,
+    /// Whether the range is read again in halves: every failure of a provider but a failed
+    /// connection or a rate limit ([`Fault::size_cannot_help`]), every disagreement (`DEC-12`), and
+    /// every answer that cannot be used (a removed log, a log at another hash), since a smaller
+    /// range leaves the block that fails alone and reads the rest (GHSA-36gm-47hq-pfx7, final
+    /// review H1).
+    pub split: bool,
+    /// Whether a provider refused the request for a reason that says nothing about its size, as the
+    /// transport saw it (a failed connection, a rate limit: [`Fault::size_cannot_help`]). Such a
+    /// range is a gap at once; the walk halves it only after [`REFUSALS_BEFORE_HALVING`] in a row
+    /// at the same block (final review C).
+    pub refused: bool,
+}
+
+impl Failure {
+    /// A failure that halving cannot help, and no provider's refusal: the store failed.
+    pub fn whole(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            split: false,
+            refused: false,
+        }
+    }
+
+    /// A failure a smaller range may not have: the range is read again in halves.
+    pub fn narrow(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            split: true,
+            refused: false,
+        }
+    }
+
+    /// From a cross-checked read: by the transport's kind of failure, never by the words, which
+    /// can be a provider's own (final review C).
+    pub fn of(e: Read) -> Self {
+        let refused = match &e {
+            Read::Disagree(_) => false,
+            Read::Unavailable(_, fault) => Fault::size_cannot_help(*fault),
+        };
+        Self {
+            reason: e.to_string(),
+            split: !refused,
+            refused,
+        }
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+/// How many ranges the walk reads in a row at one size before it doubles the size (final review
+/// B). A flood that fails every range wider than some size `n` then costs one failed read per
+/// `GROW_AFTER` good ones once the walk has settled at or under `n`, not one per good read: at 30 s
+/// a failed read and `n` = 16, the walk reads about 48 blocks per 38 s (1.3 blocks/s) where it read
+/// 12 per 32 s (0.4 blocks/s), slower than Polygon's 0.5.
+pub const GROW_AFTER: u64 = 4;
+
+/// How many times in a row a range from the same block may be refused for a reason that says
+/// nothing about its size (a failed connection, a rate limit) before the walk tries it at half the
+/// size anyway (final review C). Each is still a gap, and the next pass reads through another pair.
+pub const REFUSALS_BEFORE_HALVING: u64 = 3;
+
+/// What the follower keeps from one pass to the next in one running endpoint (GHSA-36gm-47hq-pfx7):
+/// the size the walk reads its next range at, so a range narrowed for a failure is not widened again
+/// before [`GROW_AFTER`] reads in a row succeed at it (final review B); how many times in a row the
+/// same block was refused (final review C); and where the other tokens' stream's search for a gap
+/// to retry goes on. Lost at a restart, which starts again at `max_range` and at the lowest gap.
+#[derive(Debug, Default)]
+pub struct Memory {
+    /// The walk's next range size; 0 is `max_range`.
+    size: AtomicU64,
+    /// Ranges read in a row at that size.
+    streak: AtomicU64,
+    /// The block the walk was last refused at, and how many times in a row.
+    refused: Mutex<Option<(u64, u64)>>,
+    /// The last gap the search reached (its first and last block), `None` from the start.
+    gap_after: Mutex<Option<(u64, u64)>>,
+}
+
+impl Memory {
+    fn size(&self, full: u64) -> u64 {
+        match self.size.load(Ordering::Relaxed) {
+            0 => full,
+            s => s.min(full),
+        }
+    }
+
+    /// A new size, with no read at it yet.
+    fn set_size(&self, size: u64) {
+        self.size.store(size.max(1), Ordering::Relaxed);
+        self.streak.store(0, Ordering::Relaxed);
+    }
+
+    /// One more range read at the current size: how many in a row now.
+    fn read_one(&self) -> u64 {
+        self.streak.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// A failure: the streak starts again.
+    fn break_streak(&self) {
+        self.streak.store(0, Ordering::Relaxed);
+    }
+
+    /// One more refusal of a range from `at`: how many in a row there now.
+    fn refused_at(&self, at: u64) -> u64 {
+        let mut r = self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = match *r {
+            Some((block, n)) if block == at => n + 1,
+            _ => 1,
+        };
+        *r = Some((at, n));
+        n
+    }
+
+    /// Anything but a refusal: the count starts again.
+    fn clear_refusals(&self) {
+        *self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn gap_after(&self) -> Option<(u64, u64)> {
+        *self
+            .gap_after
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_gap_after(&self, at: Option<(u64, u64)>) {
+        *self
+            .gap_after
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = at;
+    }
+}
+
+/// The other tokens' stream's bounds for one pass (final review M1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OtherBounds {
+    /// After this much wall-clock time the stream starts no read. A read already started is not cut
+    /// by it.
+    pub budget: Duration,
+    /// The most one read may take, from its start (its requests, to both providers, and the block
+    /// headers of its logs). A read cut by it is recorded as a failed try of its range, never
+    /// dropped: [`OTHER_READ_LIMIT`] in the service.
+    pub read_limit: Duration,
+    /// How many tries a one-block gap gets before it is given up.
+    pub max_tries: u64,
+}
+
+/// One read of the other tokens' stream may take this long: two requests that each time out
+/// ([`REQUEST_TIMEOUT`]), one to each provider, and a margin. With the largest budget the
+/// configuration allows (50 s) the stream ends within the health allowance (120 s).
+pub const OTHER_READ_LIMIT: Duration = Duration::from_secs(2 * REQUEST_TIMEOUT.as_secs() + 5);
+
+/// How many gaps of the other tokens' stream one search looks at, at most (final review L3): the
+/// search goes on from where the last one stopped ([`Memory`]), so its cost per pass never grows
+/// with the gaps already filled or given up.
+pub const GAP_SEARCH: u64 = 256;
 
 /// Follows one network's final point. See the module documentation.
 pub struct Follower<'a, R> {
@@ -459,6 +714,8 @@ pub struct Follower<'a, R> {
     /// amendment 0032, A5): the loop that calls `step` beats the health check after each, so a long
     /// backlog is walked in steps, not in one.
     pub max_ranges_per_step: u64,
+    /// What it keeps from one pass to the next.
+    pub memory: &'a Memory,
 }
 
 impl<R: Rpc> Follower<'_, R> {
@@ -535,6 +792,21 @@ impl<R: Rpc> Follower<'_, R> {
                 );
             }
         }
+        self.walk(&head).await
+    }
+
+    /// Reads from the watermark towards `head`, range by range, at the size [`Memory`] keeps. A
+    /// range that fails for a reason a smaller one may not have ([`Failure::split`]) halves the
+    /// size and ends the step ([`Step::Narrowed`]), so the loop beats the health check while a
+    /// heavy range is narrowed and the next step goes on at the halved size; only a block that
+    /// cannot be read alone, or a range a provider refused ([`Failure::refused`]), is a gap
+    /// (GHSA-36gm-47hq-pfx7, final review H1). [`GROW_AFTER`] whole ranges (not one the head clips short) read in a row at one size
+    /// double it, back up to `max_range`; any failure starts that count again (final review B).
+    /// A range refused [`REFUSALS_BEFORE_HALVING`] times in a row from the same block is a gap
+    /// still, and the next try reads it at half the size (final review C). So a range costs at
+    /// most `halvings(max_range)` failed reads before it is read or is one block (7 at 100
+    /// blocks), and a step records at most `max_ranges_per_step` ranges.
+    async fn walk(&self, head: &Header) -> Result<Step, sqlx::Error> {
         let watermark = store::watermark(self.pool, self.network).await?;
         let mut next = watermark.map_or(self.start_block, |w| w + 1);
         if next > head.number {
@@ -542,16 +814,49 @@ impl<R: Rpc> Follower<'_, R> {
                 watermark: watermark.unwrap_or(head.number),
             });
         }
+        let full = self.max_range.max(1);
         let (first, mut recorded, mut ranges) = (next, 0, 0);
+        let mut size = self.memory.size(full);
         while next <= head.number && ranges < self.max_ranges_per_step.max(1) {
-            let last = head.number.min(next.saturating_add(self.max_range - 1));
+            let last = head.number.min(next.saturating_add(size - 1));
+            // A range the head clips short is no evidence that `size` reads (review rw-36gm, F3).
+            let whole = last - next + 1 == size;
             match self.read_range(next, last).await {
                 Ok(found) => {
-                    recorded += self.record_read(next, last, &head, &found).await?;
+                    recorded += self
+                        .record_read(Ranges::Watermark, next, last, head, &found)
+                        .await?;
                     next = last + 1;
                     ranges += 1;
+                    self.memory.clear_refusals();
+                    // Final review B: grown only after `GROW_AFTER` reads in a row at this size, so
+                    // a size that just failed is not tried again after a single read.
+                    if size < full && whole && self.memory.read_one() >= GROW_AFTER {
+                        size = size.saturating_mul(2).min(full);
+                        self.memory.set_size(size);
+                    }
                 }
-                Err(reason) => {
+                Err(Failure { reason, split, .. }) if split && last > next => {
+                    size = (last - next).div_ceil(2);
+                    self.memory.set_size(size);
+                    self.memory.clear_refusals();
+                    tracing::info!(
+                        network = self.network,
+                        first = next,
+                        last,
+                        size,
+                        reason = %reason,
+                        "REQ-OB-3: a range could not be read; reading it again in halves"
+                    );
+                    return Ok(Step::Narrowed {
+                        at: next,
+                        size,
+                        reason,
+                    });
+                }
+                Err(Failure {
+                    reason, refused, ..
+                }) => {
                     tracing::warn!(
                         network = self.network,
                         first = next,
@@ -559,7 +864,27 @@ impl<R: Rpc> Follower<'_, R> {
                         reason = %reason,
                         "REQ-OB-3: a range could not be read; recorded as a gap, to be filled before anything after it"
                     );
-                    store::record_gap(self.pool, self.network, next, last, &head, &reason).await?;
+                    store::record_gap(self.pool, self.network, next, last, head, &reason).await?;
+                    self.memory.break_streak();
+                    if !refused {
+                        self.memory.clear_refusals();
+                    } else if self.memory.refused_at(next) >= REFUSALS_BEFORE_HALVING && last > next
+                    {
+                        // Final review C: no kind of failure holds the walk at one size for good. The
+                        // range is still a gap now (the pass does not beat, and the next pass reads
+                        // through another pair); the next try reads it at half the size.
+                        let halved = (last - next).div_ceil(2);
+                        self.memory.set_size(halved);
+                        self.memory.clear_refusals();
+                        tracing::info!(
+                            network = self.network,
+                            first = next,
+                            last,
+                            size = halved,
+                            refusals = REFUSALS_BEFORE_HALVING,
+                            "REQ-OB-3: a range was refused again and again; the next try reads it in halves"
+                        );
+                    }
                     return Ok(Step::Gap {
                         first: next,
                         last,
@@ -576,32 +901,315 @@ impl<R: Rpc> Follower<'_, R> {
         })
     }
 
-    /// The vault's logs in blocks `first` to `last`, the same from both providers, each at the
-    /// hash both give for its block, classified. Any failure is the range's gap reason.
-    pub async fn read_range(&self, first: u64, last: u64) -> Result<Vec<Observed>, String> {
+    /// The other tokens' stream (module documentation, "Other tokens"): from where it stopped to
+    /// the watermark, in ranges recorded in `other_token_ranges`, never in `observation_ranges`,
+    /// under the latest final head the store holds. The loop calls it after the payouts and the
+    /// proofs (review finding 3), only in a pass that reached the final point (final review A).
+    ///
+    /// No read starts once `bounds.budget` has passed; a read that started runs to its end or to
+    /// `bounds.read_limit`, and is recorded either way: what it read, or a failed try of its range
+    /// (final review M1). So nothing the stream tries goes unrecorded, and a stream that cannot
+    /// read shows in `other_token_open_gaps` and `other_token_lag_blocks`.
+    ///
+    /// First, at most one open gap whose last try is an hour old is tried again
+    /// ([`store::other_gap_to_retry`], at most [`GAP_SEARCH`] gaps looked at): a read of exactly
+    /// its blocks fills it; a gap of more than one block that fails for a reason a smaller range
+    /// may not have is split in two halves, each a gap of its own (final review L2); any other
+    /// failure is one more try, and the try that spends `max_tries` gives it up, with a read
+    /// anomaly (review finding 4). Then the stream reads on from its frontier: a range that fails
+    /// that way is halved while the budget lasts, down to one block, and is a gap there, passed;
+    /// when the budget or `halvings(max_range)` failed reads in a row are spent first, the range
+    /// that failed last is the gap, passed, and the stream stops, so the next pass goes on after it.
+    /// A failed connection is a gap at once and ends the stream for this pass. A pass reads at most
+    /// `max_ranges_per_step` ranges.
+    /// Nothing here fails the pass but the store.
+    pub async fn step_other(&self, bounds: OtherBounds) -> Result<(), sqlx::Error> {
+        let deadline = tokio::time::Instant::now() + bounds.budget;
+        let max_tries = bounds.max_tries.max(1);
+        let Some(head) = store::latest_final_head(self.pool, self.network).await? else {
+            return Ok(());
+        };
+        let Some(top) = store::watermark(self.pool, self.network)
+            .await?
+            .map(|w| w.min(head.number))
+        else {
+            return Ok(());
+        };
+        if let Some(gap) = self.gap_to_retry().await? {
+            self.retry_other_gap(gap, &head, bounds.read_limit, max_tries)
+                .await?;
+        }
+        let mut next = store::other_frontier(self.pool, self.network)
+            .await?
+            .map_or(self.start_block, |w| w + 1);
+        let full = self.max_range.max(1);
+        let (mut size, mut ranges, mut failures) = (full, 0, 0);
+        while next <= top
+            && ranges < self.max_ranges_per_step.max(1)
+            && tokio::time::Instant::now() < deadline
+        {
+            let last = top.min(next.saturating_add(size - 1));
+            match self.read_other_bounded(next, last, bounds.read_limit).await {
+                Ok(found) => {
+                    self.record_other(next, last, &head, found).await?;
+                    next = last + 1;
+                    ranges += 1;
+                    failures = 0;
+                    size = size.saturating_mul(2).min(full);
+                }
+                Err(Failure { split, .. })
+                    if split
+                        && last > next
+                        && failures < halvings(full)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    failures += 1;
+                    size = (last - next).div_ceil(2);
+                }
+                Err(Failure { reason, split, .. }) => {
+                    tracing::warn!(
+                        network = self.network,
+                        first = next,
+                        last,
+                        reason = %reason,
+                        "REQ-IN-6: the other tokens' transfers to the vault could not be read; \
+                         recorded as a gap of their own, tried again later; the watermark is not held"
+                    );
+                    store::record_other_gap(self.pool, self.network, next, last, &head, &reason)
+                        .await?;
+                    next = last + 1;
+                    if !split || failures >= halvings(full) {
+                        // No provider could be connected to, or this pass's halvings are spent: the
+                        // rest of it would fail alike.
+                        break;
+                    }
+                    failures += 1;
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            tracing::debug!(
+                network = self.network,
+                budget_ms = bounds.budget.as_millis(),
+                "REQ-IN-6: the other tokens' stream used its budget for this pass; it goes on next pass"
+            );
+        }
+        Ok(())
+    }
+
+    /// The open gap to try again this pass, if any (final review L3): the search goes on after the
+    /// gap it reached last time, looks at [`GAP_SEARCH`] gaps at most, and starts again from the
+    /// lowest once it finds none after.
+    async fn gap_to_retry(&self) -> Result<Option<store::OtherGap>, sqlx::Error> {
+        let after = self.memory.gap_after();
+        let search = store::other_gap_to_retry(self.pool, self.network, after, GAP_SEARCH).await?;
+        match search {
+            store::GapSearch::Found(gap) => {
+                self.memory.set_gap_after(Some((gap.first, gap.last)));
+                Ok(Some(gap))
+            }
+            store::GapSearch::NoneUpTo(reached) => {
+                self.memory.set_gap_after(Some(reached));
+                Ok(None)
+            }
+            store::GapSearch::NoneAfter if after.is_some() => {
+                self.memory.set_gap_after(None);
+                match store::other_gap_to_retry(self.pool, self.network, None, GAP_SEARCH).await? {
+                    store::GapSearch::Found(gap) => {
+                        self.memory.set_gap_after(Some((gap.first, gap.last)));
+                        Ok(Some(gap))
+                    }
+                    store::GapSearch::NoneUpTo(reached) => {
+                        self.memory.set_gap_after(Some(reached));
+                        Ok(None)
+                    }
+                    store::GapSearch::NoneAfter => Ok(None),
+                }
+            }
+            store::GapSearch::NoneAfter => Ok(None),
+        }
+    }
+
+    /// Tries `gap` again: a read of exactly its blocks fills it; a failure a smaller range may not
+    /// have splits a gap of more than one block in two; any other failure is one more try, and
+    /// the try that spends `max_tries` gives it up.
+    async fn retry_other_gap(
+        &self,
+        gap: store::OtherGap,
+        head: &Header,
+        read_limit: Duration,
+        max_tries: u64,
+    ) -> Result<(), sqlx::Error> {
+        if gap.tries >= max_tries {
+            // Its tries are spent (a bound lowered since): given up without another read.
+            return store::abandon_other_gap(
+                self.pool,
+                self.network,
+                gap,
+                head,
+                "the gap's tries were spent before this pass",
+            )
+            .await;
+        }
+        match self
+            .read_other_bounded(gap.first, gap.last, read_limit)
+            .await
+        {
+            Ok(found) => {
+                self.record_other(gap.first, gap.last, head, found).await?;
+            }
+            Err(Failure { reason, split, .. }) if split && gap.last > gap.first => {
+                tracing::info!(
+                    network = self.network,
+                    first = gap.first,
+                    last = gap.last,
+                    reason = %reason,
+                    "REQ-IN-6: a gap of the other tokens' stream failed again; split in two halves"
+                );
+                store::split_other_gap(self.pool, self.network, gap, head, &reason).await?;
+            }
+            Err(Failure { reason, .. }) => {
+                store::record_other_gap(
+                    self.pool,
+                    self.network,
+                    gap.first,
+                    gap.last,
+                    head,
+                    &reason,
+                )
+                .await?;
+                let tried = store::OtherGap {
+                    tries: gap.tries + 1,
+                    ..gap
+                };
+                if tried.tries >= max_tries {
+                    tracing::error!(
+                        network = self.network,
+                        first = gap.first,
+                        last = gap.last,
+                        tries = tried.tries,
+                        reason = %reason,
+                        "REQ-IN-6: a gap of the other tokens' stream is given up after its tries; a read anomaly is recorded for a person"
+                    );
+                    store::abandon_other_gap(self.pool, self.network, tried, head, &reason).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Follower::read_other_range`], cut at `limit`: a read cut is a failure a smaller range may
+    /// not have, recorded by the caller as a try of its range (final review M1).
+    async fn read_other_bounded(
+        &self,
+        first: u64,
+        last: u64,
+        limit: Duration,
+    ) -> Result<Vec<Observed>, Failure> {
+        match tokio::time::timeout(limit, self.read_other_range(first, last)).await {
+            Ok(read) => read,
+            Err(_) => Err(Failure::narrow(format!(
+                "the read of blocks {first} to {last} did not end within {} ms",
+                limit.as_millis()
+            ))),
+        }
+    }
+
+    /// Records an other tokens' range, without the references a `Payout` already holds.
+    async fn record_other(
+        &self,
+        first: u64,
+        last: u64,
+        head: &Header,
+        mut found: Vec<Observed>,
+    ) -> Result<usize, sqlx::Error> {
+        let paired = store::paired_references(self.pool, self.network, first, last).await?;
+        found.retain(|o| {
+            !(matches!(o.event, "UnpairedReference" | "UndecodedReference")
+                && paired.contains(&(o.log.block_hash.to_vec(), o.log.log_index)))
+        });
+        self.record_read(Ranges::OtherTokens, first, last, head, &found)
+            .await
+    }
+
+    /// The logs `queries` answer in blocks `first` to `last` that `keep` keeps, by block and index.
+    /// A removed log, or one outside the blocks asked for, fails the range.
+    async fn fetch(
+        &self,
+        first: u64,
+        last: u64,
+        queries: &[LogQuery],
+        keep: impl Fn(&Log) -> bool,
+    ) -> Result<BTreeMap<(u64, u64), Log>, Failure> {
+        let mut logs: BTreeMap<(u64, u64), Log> = BTreeMap::new();
+        for q in queries {
+            for l in self.pair.logs(q).await.map_err(Failure::of)? {
+                if l.removed {
+                    return Err(Failure::narrow(format!(
+                        "REQ-OB-2: log {} of block {} is marked removed below the final point",
+                        l.log_index, l.block_number
+                    )));
+                }
+                if !(first..=last).contains(&l.block_number) {
+                    return Err(Failure::narrow(format!(
+                        "a log of block {} answers a query for blocks {first} to {last}",
+                        l.block_number
+                    )));
+                }
+                if keep(&l) {
+                    logs.insert((l.block_number, l.log_index), l);
+                }
+            }
+        }
+        Ok(logs)
+    }
+
+    /// The vault's logs in blocks `first` to `last` that the watermark waits for, the same from
+    /// both providers, each at the hash both give for its block, classified. Any failure is the
+    /// range's gap reason.
+    ///
+    /// Only logs no stranger can multiply are asked for (GHSA-36gm-47hq-pfx7): the watched tokens'
+    /// `Transfer`s to the vault ([`Watch::watched_tokens`]), the `Transfer`s from the vault of
+    /// those and of every token ever admitted on the network (review finding 7), the directing
+    /// contracts' `Directed`, the admitted tokens' `Upgraded`, and the emitter's `Reference`s **of
+    /// the transactions in which the vault sent one of those tokens**, from those transactions'
+    /// receipts. Anyone can call the emitter, so its other `Reference`s are read with the other
+    /// tokens.
+    pub async fn read_range(&self, first: u64, last: u64) -> Result<Vec<Observed>, Failure> {
         let w = &self.watch;
         let vault = w.vault.into_word();
-        let queries = [
-            LogQuery {
+        let watched = w.watched_tokens();
+        // S1 (F-009 NOTES 13): the vault's outflows of a token no longer admitted keep a proof
+        // unknown as an admitted one's do, so they are read for every token ever admitted.
+        let mut outflow_tokens = watched.clone();
+        for t in store::tokens_ever_admitted(self.pool, self.network)
+            .await
+            .map_err(|e| Failure::whole(format!("the store: {e}")))?
+        {
+            if let Ok(a) = t.parse::<Address>() {
+                outflow_tokens.push(a);
+            }
+        }
+        outflow_tokens.sort();
+        outflow_tokens.dedup();
+        let mut queries = Vec::new();
+        if !watched.is_empty() {
+            // Never with an empty address list, which asks for every contract's logs.
+            queries.push(LogQuery {
                 from: first,
                 to: last,
-                address: vec![],
+                address: watched,
                 topics: vec![Some(TRANSFER_TOPIC), None, Some(vault)],
-            },
-            LogQuery {
+            });
+        }
+        if !outflow_tokens.is_empty() {
+            queries.push(LogQuery {
                 from: first,
                 to: last,
-                address: vec![],
+                address: outflow_tokens.clone(),
                 topics: vec![Some(TRANSFER_TOPIC), Some(vault)],
-            },
-            LogQuery {
-                from: first,
-                to: last,
-                address: vec![w.emitter],
-                topics: vec![Some(REFERENCE_TOPIC)],
-            },
-        ];
-        let mut queries = queries.to_vec();
+            });
+        }
         if !w.directing.is_empty() {
             // F-018: the directing contracts' `Directed` logs, and only when any is declared.
             queries.push(LogQuery {
@@ -621,24 +1229,102 @@ impl<R: Rpc> Follower<'_, R> {
                 topics: vec![Some(UPGRADED_TOPIC)],
             });
         }
-        let mut logs: BTreeMap<(u64, u64), Log> = BTreeMap::new();
-        for q in &queries {
-            for l in self.pair.logs(q).await.map_err(|e| e.to_string())? {
-                if l.removed {
-                    return Err(format!(
-                        "REQ-OB-2: log {} of block {} is marked removed below the final point",
+        let mut logs = self.fetch(first, last, &queries, |_| true).await?;
+        // The transactions in which the vault sent value: a payout, an outflow, a conversion's
+        // input. Their references pair a payout (`INV-14`) and keep a proof unknown (F-009
+        // NOTES 13), so all of them are read, from each one's receipt.
+        let sent: BTreeSet<(u64, u64, B256)> = logs
+            .values()
+            .filter_map(|l| {
+                let (from, _, value) = (l.topics.first() == Some(&TRANSFER_TOPIC))
+                    .then(|| evm::decode_transfer(&l.topics, &l.data))
+                    .flatten()?;
+                (from == w.vault && !value.is_zero()).then_some((
+                    l.block_number,
+                    l.tx_index,
+                    l.tx_hash,
+                ))
+            })
+            .collect();
+        // Only the logs read from a receipt are compared between the providers (review finding
+        // 6): the emitter's references and the vault's transfers out of those tokens. A provider
+        // that differs on another log of the transaction (a network's fee log) holds nothing.
+        let is_reference =
+            |l: &Log| l.address == w.emitter && l.topics.first() == Some(&REFERENCE_TOPIC);
+        let relied_on = |l: &Log| {
+            is_reference(l)
+                || (l.topics.first() == Some(&TRANSFER_TOPIC)
+                    && l.topics.get(1) == Some(&vault)
+                    && outflow_tokens.contains(&l.address))
+        };
+        for (n, index, hash) in sent {
+            let Some(tx_logs) = self
+                .pair
+                .receipt_logs_where(hash, relied_on)
+                .await
+                .map_err(Failure::of)?
+            else {
+                return Err(Failure::narrow(format!(
+                    "the receipt of {hash} is missing below the final point"
+                )));
+            };
+            for l in tx_logs {
+                if l.removed || l.block_number != n || l.tx_index != index || l.tx_hash != hash {
+                    return Err(Failure::narrow(format!(
+                        "the receipt of {hash} carries log {} of block {}, not of its \
+                         transaction in block {n}",
                         l.log_index, l.block_number
-                    ));
+                    )));
                 }
-                if !(first..=last).contains(&l.block_number) {
-                    return Err(format!(
-                        "a log of block {} answers a query for blocks {first} to {last}",
-                        l.block_number
-                    ));
+                if is_reference(&l) {
+                    logs.insert((l.block_number, l.log_index), l);
                 }
-                logs.insert((l.block_number, l.log_index), l);
             }
         }
+        self.assemble(logs).await
+    }
+
+    /// The vault's logs in blocks `first` to `last` that the watermark does not wait for
+    /// (module documentation, "Other tokens"): the `Transfer`s to the vault of any token but those
+    /// of nothing, and the emitter's `Reference`s, checked and classified as
+    /// [`Follower::read_range`]'s are. A watched token's are read too, for the declarations may
+    /// have changed since the walk read the block; what the walk recorded is skipped at its
+    /// coordinate (`INV-10`).
+    pub async fn read_other_range(&self, first: u64, last: u64) -> Result<Vec<Observed>, Failure> {
+        let w = &self.watch;
+        let queries = [
+            LogQuery {
+                from: first,
+                to: last,
+                address: vec![],
+                topics: vec![Some(TRANSFER_TOPIC), None, Some(w.vault.into_word())],
+            },
+            LogQuery {
+                from: first,
+                to: last,
+                address: vec![w.emitter],
+                topics: vec![Some(REFERENCE_TOPIC)],
+            },
+        ];
+        let logs = self
+            .fetch(first, last, &queries, |l| {
+                if l.address == w.emitter && l.topics.first() == Some(&REFERENCE_TOPIC) {
+                    return true;
+                }
+                // A transfer of nothing carries nothing. A watched token's are kept: the walk
+                // recorded those it read, and `INV-10`'s coordinate dedupe skips them here, but a
+                // token declared since the walk read its block (a restart) left that block's
+                // transfer to this stream alone (review rw-36gm, F1: `REQ-IN-6`).
+                !matches!(evm::decode_transfer(&l.topics, &l.data),
+                          Some((_, _, value)) if value.is_zero())
+            })
+            .await?;
+        self.assemble(logs).await
+    }
+
+    /// `logs`, each at the hash both providers give for its block, grouped by transaction and
+    /// classified.
+    async fn assemble(&self, logs: BTreeMap<(u64, u64), Log>) -> Result<Vec<Observed>, Failure> {
         // REQ-OB-2: each log's block still has the hash it reports, as both providers give it.
         let mut headers: BTreeMap<u64, Header> = BTreeMap::new();
         for &(n, _) in logs.keys() {
@@ -647,9 +1333,12 @@ impl<R: Rpc> Follower<'_, R> {
             }
             let h = match self.pair.header(n).await {
                 Ok(Some(h)) => h,
-                Ok(None) => return Err(format!("block {n} is missing below the final point")),
-                Err(Read::Disagree(d)) => return Err(format!("DEC-12: {d}")),
-                Err(e) => return Err(e.to_string()),
+                Ok(None) => {
+                    return Err(Failure::narrow(format!(
+                        "block {n} is missing below the final point"
+                    )));
+                }
+                Err(e) => return Err(Failure::of(e)),
             };
             headers.insert(n, h);
         }
@@ -657,10 +1346,10 @@ impl<R: Rpc> Follower<'_, R> {
         for l in logs.into_values() {
             let h = &headers[&l.block_number];
             if l.block_hash != h.hash {
-                return Err(format!(
+                return Err(Failure::narrow(format!(
                     "REQ-OB-2: log {} of block {} reports block hash {}, the final chain has {}",
                     l.log_index, l.block_number, l.block_hash, h.hash
-                ));
+                )));
             }
             by_tx
                 .entry((l.block_number, l.tx_index))
@@ -670,20 +1359,21 @@ impl<R: Rpc> Follower<'_, R> {
         let mut out = Vec::new();
         for ((n, _), tx_logs) in by_tx {
             if tx_logs.iter().any(|l| l.tx_hash != tx_logs[0].tx_hash) {
-                return Err(format!(
+                return Err(Failure::narrow(format!(
                     "two transaction hashes at one transaction index of block {n}"
-                ));
+                )));
             }
-            out.extend(w.classify(&tx_logs, headers[&n].timestamp));
+            out.extend(self.watch.classify(&tx_logs, headers[&n].timestamp));
         }
         Ok(out)
     }
 
-    /// Records blocks `first` to `last` as read under `head`, with their observations, each
-    /// final, in one transaction. An observation already recorded at its coordinate is not
-    /// recorded again (`INV-10`). Returns how many were new.
+    /// Records blocks `first` to `last` as read under `head`, in `ranges`, with their
+    /// observations, each final, in one transaction. An observation already recorded at its
+    /// coordinate is not recorded again (`INV-10`). Returns how many were new.
     async fn record_read(
         &self,
+        ranges: Ranges,
         first: u64,
         last: u64,
         head: &Header,
@@ -727,10 +1417,11 @@ impl<R: Rpc> Follower<'_, R> {
                 .await?;
             }
         }
-        sqlx::query(
-            "INSERT INTO observation_ranges (network, first_block, last_block, outcome, \
+        sqlx::query(&format!(
+            "INSERT INTO {} (network, first_block, last_block, outcome, \
                final_block_number, final_block_hash) VALUES ($1, $2, $3, 'read', $4, $5)",
-        )
+            ranges.table()
+        ))
         .bind(self.network)
         .bind(i64_of(first)?)
         .bind(i64_of(last)?)
@@ -741,4 +1432,27 @@ impl<R: Rpc> Follower<'_, R> {
         tx.commit().await?;
         Ok(new)
     }
+}
+
+/// Where a range read is recorded.
+#[derive(Clone, Copy, Debug)]
+enum Ranges {
+    /// `observation_ranges`: the watermark's.
+    Watermark,
+    /// `other_token_ranges` (migration 0152): the other tokens' stream, never the watermark's.
+    OtherTokens,
+}
+
+impl Ranges {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Watermark => "observation_ranges",
+            Self::OtherTokens => "other_token_ranges",
+        }
+    }
+}
+
+/// How many times a range of `size` blocks halves before one block is left, at most.
+fn halvings(size: u64) -> u64 {
+    u64::from(64 - size.max(1).saturating_sub(1).leading_zeros())
 }
