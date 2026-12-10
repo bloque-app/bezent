@@ -67,7 +67,7 @@ async fn payout(
 ) -> Outcome {
     let reference = reference32(None);
     let payload = delivery::evm_signing_payload(&EvmTx {
-        chain_id: 137,
+        chain_id: 80002,
         nonce: next_nonce(),
         priority_fee: fees.priority_fee,
         max_fee: fees.max_fee,
