@@ -40,6 +40,8 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
         <h2 id="h-recipient">3. Recipient on Kreivo</h2>
         <label for="recipient">Kreivo address (SS58)</label>
         <input id="recipient" autocomplete="off" spellcheck="false" placeholder="H…" />
+        <p class="muted">The recipient must be able to sign on Kreivo: it is the account that redeems the bridged asset later.
+          An account that cannot (a Ledger-backed one, an Ethereum-type key, one locked to another chain) could not.</p>
         <p><button id="from-kreivo-wallet" type="button" class="link">Use an account from a Kreivo wallet</button></p>
         <div id="kreivo-accounts" class="wallets"></div>
         <p id="recipient-status" class="muted"></p>
@@ -113,10 +115,14 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
         <p><button id="status-withdrawal" type="button" class="secondary">Look up the withdrawal</button></p>
         <p id="status-note" class="muted"></p>
         <dl id="status-result" class="facts"></dl>
+        <p id="status-ask-row" hidden>
+          <button id="status-ask" type="button" class="secondary">Ask bezent</button>
+          <span id="status-ask-note" class="muted"></span>
+        </p>
       </section>
     </main>
     <footer class="muted">
-      <p>
+      <p id="footer-note">
         No server, no analytics, no third-party script: this page talks to your wallets and to Kreivo through a light
         client in your browser.
       </p>

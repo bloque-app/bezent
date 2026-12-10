@@ -28,7 +28,9 @@ const ALICE_SS58 = 'HNZata7iMYWmk5RvZRTiAsSDhV8366zq2YGb3tLH5Upf74F';
 const A1 = '0x1111111111111111111111111111111111111111' as Address;
 const A2 = '0x2222222222222222222222222222222222222222' as Address;
 
+const KREIVO_GENESIS = `0x${'c7'.repeat(32)}`;
 const fake = vi.hoisted(() => ({
+  pjsAccounts: [] as { address: string; name?: string; type?: string; genesisHash?: string | null }[],
   connects: [] as { account: string; resolve: (s: unknown) => void }[],
   deposits: [] as { args: unknown[]; resolve: (r: unknown) => void; reject: (e: unknown) => void }[],
   redeems: [] as { resolve: (r: unknown) => void; reject: (e: unknown) => void }[],
@@ -68,7 +70,7 @@ vi.mock('../src/kreivo/client', () => ({
   connectKreivo: async () => {
     fake.connects2++;
     return {
-      client: {},
+      client: { getChainSpecData: async () => ({ genesisHash: KREIVO_GENESIS }) },
       api: {},
       synced: fake.hold ? new Promise<void>((resolve, reject) => (fake.sync = { resolve, reject })) : Promise.resolve(),
       close: () => undefined,
@@ -104,7 +106,8 @@ vi.mock('../src/evm/deposit', async (original) => {
   };
 });
 
-vi.mock('../src/kreivo/wallets', () => ({
+vi.mock('../src/kreivo/wallets', async (original) => ({
+  ...(await original<typeof import('../src/kreivo/wallets')>()),
   kreivoWalletNames: () => ['polkadot-js'],
   enableKreivoWallet: async () => ({
     name: 'polkadot-js',
@@ -112,6 +115,12 @@ vi.mock('../src/kreivo/wallets', () => ({
     provideMetadata: async () => (fake.provided++, 'provided'),
     accounts: [{ wallet: 'polkadot-js', name: 'Alice', account: ALICE, address: ALICE_SS58, signer: { publicKey: new Uint8Array(32) } }],
   }),
+}));
+
+// The deposit's recipient picker (polkadot-api's injected-extension reader): accounts of several kinds.
+vi.mock('polkadot-api/pjs-signer', () => ({
+  getInjectedExtensions: () => ['talisman'],
+  connectInjectedExtension: async () => ({ getAccounts: () => fake.pjsAccounts }),
 }));
 
 vi.mock('../src/kreivo/redeem', async (original) => {
@@ -1037,6 +1046,26 @@ describe('a signature over another payload, and an unclear outcome', () => {
     expect($('redeem-progress').textContent).toMatch(/settled, but its outcome could not be shown/);
     expect(lockRow()).not.toMatch(/locked: the redemption/);
     expect(store.has(pendingKey)).toBe(false);
+  });
+});
+
+describe('the deposit’s recipient picker', () => {
+  it('lists the accounts the redeem could sign with, as the redeem does, and says the recipient must sign on Kreivo (issue #165)', async () => {
+    await load();
+    fake.pjsAccounts = [
+      { address: ALICE_SS58, name: 'Plain', type: 'sr25519' },
+      { address: ALICE_SS58, name: 'Bound to Kreivo', type: 'ed25519', genesisHash: KREIVO_GENESIS },
+      { address: ALICE_SS58, name: 'Ethereum key', type: 'ethereum' },
+      { address: ALICE_SS58, name: 'Bound elsewhere', type: 'sr25519', genesisHash: `0x${'11'.repeat(32)}` },
+    ];
+    $('from-kreivo-wallet').click();
+    await flush();
+    const names = [...$('kreivo-accounts').querySelectorAll('button')].map((b) => b.textContent);
+    expect(names).toHaveLength(2);
+    expect(names[0]).toMatch(/^Plain: /);
+    expect(names[1]).toMatch(/^Bound to Kreivo: /);
+    expect($('kreivo-accounts').textContent).toContain('2 account(s) are not listed');
+    expect(document.body.textContent).toContain('The recipient must be able to sign on Kreivo');
   });
 });
 

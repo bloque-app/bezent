@@ -32,7 +32,7 @@ import { decodeSs58, encodeSs58 } from '../lib/ss58';
 import { fromHex, type Hex } from '../lib/bytes';
 import { depositReference, mintReference, payoutReference, unassociatedRefundPayoutReference, unassociatedRefundReference, withdrawalReference } from '../lib/refs';
 import { checkPayout, depositOnPolygon, findPayout, type Finality, type PayoutSearch } from '../status/polygon';
-import { depositByCoordinate, withdrawalByRedemption, type RouteResult } from '../status/route';
+import { depositByCoordinate, UNRECOGNISED, withdrawalByRedemption, type RouteResult } from '../status/route';
 import { $, errorText, facts, say } from './dom';
 
 export interface StatusHost {
@@ -55,6 +55,12 @@ const finalText = (f: Finality) =>
       ? `final (block ${f.blockNumber} ≤ finalized head ${f.finalized})`
       : `included, not final yet (block ${f.blockNumber}; finalized head ${f.finalized})`;
 
+/** The row shown in place of bezent's answer until the user asks for it (nothing has been sent). */
+const NOT_ASKED = (route: string, what: string): [string, string] => [
+  'bezent’s status route',
+  `not asked: “Ask bezent” sends ${what} to ${new URL(route).origin}`,
+];
+
 function routeRows(r: RouteResult): [string, string][] {
   switch (r.kind) {
     case 'unset':
@@ -73,7 +79,8 @@ function routeRows(r: RouteResult): [string, string][] {
         const where = [c.tx_hash, c.block_number !== undefined ? `block ${c.block_number}` : '', c.block_hash, c.position_kind ? `${c.position_kind} ${c.position_index ?? ''}` : '']
           .filter(Boolean)
           .join(' · ');
-        rows.push([`${c.role ?? 'Coordinate'} (${c.network})`, `${where}${c.final === undefined ? '' : c.final ? ', final' : ', not final'}`]);
+        const fin = c.final === undefined ? '' : c.final === UNRECOGNISED ? ', finality unrecognised' : c.final ? ', final' : ', not final';
+        rows.push([`${c.role ?? 'Coordinate'} (${c.network})`, `${where}${fin}`]);
       }
       if (a.updated_at) rows.push(['Reported at', a.updated_at]);
       return rows;
@@ -130,6 +137,42 @@ export function searchRows(label: string, s: PayoutSearch, check: { to: Address;
 export function initStatus(host: StatusHost) {
   const out = $('status-result');
   const note = $('status-note');
+  const askRow = $('status-ask-row');
+  const askButton = $<HTMLButtonElement>('status-ask');
+
+  // The status route is a server of bezent's: a lookup reaches it only when the user clicks "Ask bezent", never as
+  // part of reading the chain, and never from a `#status=` link. `pending` is the lookup the click would send.
+  let pending: { rows: [string, string][]; show: () => void; slot: number; ask: () => Promise<RouteResult>; sent?: boolean } | undefined;
+  const offer = (p: NonNullable<typeof pending>, what: string, route: string) => {
+    pending = p;
+    $('status-ask-note').textContent = `Sends ${what} to ${new URL(route).origin}, bezent’s public status route. Nothing is sent until you click.`;
+    askRow.hidden = false;
+    askButton.disabled = false;
+  };
+  const clearOffer = () => {
+    pending = undefined;
+    askRow.hidden = true;
+  };
+  askButton.addEventListener('click', () => {
+    const p = pending;
+    if (!p || p.sent) return; // one question per lookup, however often the button is pressed
+    p.sent = true;
+    askButton.disabled = true;
+    void p.ask().then((r) => {
+      if (pending !== p) return; // another lookup began meanwhile
+      p.rows.splice(p.slot, 1, ...routeRows(r));
+      pending = undefined;
+      askRow.hidden = true;
+      p.show();
+    });
+  });
+  // The footer says so, in builds that name a route.
+  if (host.route) {
+    const footer = document.getElementById('footer-note');
+    if (footer) {
+      footer.textContent = `No analytics, no third-party script: this page talks to your wallets and to Kreivo through a light client in your browser. One exception: on the status page, “Ask bezent” sends the coordinate (or the redeemer and reference) you looked up to bezent’s status route at ${new URL(host.route).origin}, and only when you click it.`;
+    }
+  }
 
   function polygon(): { n: ResolvedNetwork; s: Session } | string {
     const n = host.network();
@@ -142,6 +185,7 @@ export function initStatus(host: StatusHost) {
   async function deposit(tx: string, logText: string) {
     const rows: [string, string][] = [];
     const show = () => facts(out, rows);
+    clearOffer();
     if (!HASH.test(tx.trim())) return say(note, 'A transaction hash is 0x and 64 hex digits.', 'error');
     // Empty: the Transfer is found from the receipt (the transaction's one directed deposit).
     const given = logText.trim() !== '';
@@ -220,7 +264,10 @@ export function initStatus(host: StatusHost) {
         }
       }
       rows[0] = ['State (from chain data)', state];
-      rows.push(...routeRows(await depositByCoordinate(host.route, c)));
+      if (host.route) {
+        rows.push(NOT_ASKED(host.route, 'this arrival’s coordinate (network, block, position)'));
+        offer({ rows, show, slot: rows.length - 1, ask: () => depositByCoordinate(host.route, c) }, 'this arrival’s coordinate (network, block, position)', host.route);
+      } else rows.push(...routeRows({ kind: 'unset' }));
       show();
       say(note, '');
     } catch (e) {
@@ -235,6 +282,7 @@ export function initStatus(host: StatusHost) {
   async function withdrawal(redeemerText: string, referenceText: string) {
     const rows: [string, string][] = [];
     const show = () => facts(out, rows);
+    clearOffer();
     const n = host.network();
     if (!n) return say(note, 'Pick a network the app does not refuse first.', 'error');
     const d = decodeSs58(redeemerText.trim());
@@ -299,7 +347,10 @@ export function initStatus(host: StatusHost) {
         }
       }
       rows[0] = ['State (from chain data)', state];
-      rows.push(...routeRows(await withdrawalByRedemption(host.route, redeemer, reference)));
+      if (host.route) {
+        rows.push(NOT_ASKED(host.route, 'this redemption’s redeemer and reference'));
+        offer({ rows, show, slot: rows.length - 1, ask: () => withdrawalByRedemption(host.route, redeemer, reference) }, 'this redemption’s redeemer and reference', host.route);
+      } else rows.push(...routeRows({ kind: 'unset' }));
       show();
       say(note, '');
     } catch (e) {
