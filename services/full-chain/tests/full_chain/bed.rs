@@ -39,7 +39,9 @@ use bezent_core_service::{Core, Settings};
 use bezent_evm_endpoint::broadcast::Broadcast;
 use bezent_evm_endpoint::evm::{self, Contracts};
 use bezent_evm_endpoint::network::{self, Declarations, Identity};
-use bezent_evm_endpoint::observe::{Follower as EvmFollower, Step as EvmStep, Watch};
+use bezent_evm_endpoint::observe::{
+    Follower as EvmFollower, Memory as EvmMemory, Step as EvmStep, Watch,
+};
 use bezent_evm_endpoint::pair::Pair;
 use bezent_evm_endpoint::proof::Prover as EvmProver;
 use bezent_evm_endpoint::rpc::Http;
@@ -713,6 +715,9 @@ pub struct Bed {
     directing: Vec<(Address, u64)>,
     /// The directing contract, when there is one.
     pub directed: Option<Address>,
+    /// What the EVM follower keeps from one pass to the next (GHSA-36gm-47hq-pfx7), as the
+    /// endpoint's own loop keeps one for the life of the process.
+    evm_memory: EvmMemory,
 }
 
 impl Bed {
@@ -959,6 +964,7 @@ impl Bed {
             ingress,
             kreivo_start: 1,
             directed: directing.first().map(|(a, _)| *a),
+            evm_memory: EvmMemory::default(),
             directing,
         };
         // The Kreivo endpoint's start-up: the anchor of its start block (kreivo-endpoint main.rs).
@@ -990,6 +996,7 @@ impl Bed {
             start_block: PINNED_BLOCK + 1,
             max_range: 500,
             max_ranges_per_step: 1_000,
+            memory: &self.evm_memory,
         }
     }
 
@@ -1020,6 +1027,13 @@ impl Bed {
                 max_gas: 500_000,
                 max_fee: 3_000_000_000_000,
                 margin_percent: 130,
+                // Polygon PoS's floor and the declared defaults (GHSA-36gm-47hq-pfx7), as the
+                // evm-endpoint fork tests use.
+                fees: bezent_evm_endpoint::pair::FeePolicy {
+                    min_priority_fee: 25_000_000_000,
+                    base_multiple: 4,
+                    tolerance: 25_000_000_000,
+                },
             },
         }
     }
