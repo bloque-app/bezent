@@ -49,6 +49,9 @@ async fn declarations(pool: &PgPool) {
          INSERT INTO admitted_tokens (network, token, asset, precision) VALUES \
            ('origin-a', 'token-a', 'asset-a', 6); \
          INSERT INTO reserves (asset, network, address) VALUES ('asset-a', 'origin-a', '0xreserve'); \
+         INSERT INTO routes (asset, network, direction, minimum, maximum, window_limit, \
+             window_seconds, capacity, cutoffs, completion_budget_seconds) \
+         VALUES ('asset-a', 'origin-a', 'deposit', 1, 1000000, 100000000, 86400, 100, '[]', 3600); \
          INSERT INTO observations (network, block_number, block_hash, block_time, position_kind, \
              position_index, token, amount, sender, recipient, executed, kind) \
          SELECT 'origin-a', 10, '\\xaa', now(), 'log', i, 'token-a', 1000, '0xsender', \
@@ -234,12 +237,13 @@ async fn req_in_4_the_ingress_still_records_a_refused_destination_and_never_acce
             .expect_err("accepted with a destination that does not decode");
         assert_refusal(&err, "ERR-InvalidDestination", "its acceptance");
     }
-    // The same request with a destination that decodes is accepted, as before.
-    sqlx::raw_sql(&unbound("bz-r-good", SS58_ONE_BYTE))
+    // The same request with a destination that decodes is accepted, as before: bound to its
+    // arrival, on its route (an unbound deposit is never accepted, migration 0153).
+    sqlx::raw_sql(&deposit("bz-d-good", SS58_ONE_BYTE, 39))
         .execute(&ingress)
         .await
         .unwrap();
-    sqlx::raw_sql(&transition("bz-r-good", "Accepted", "NULL"))
+    sqlx::raw_sql(&transition("bz-d-good", "Accepted", "NULL"))
         .execute(&ingress)
         .await
         .expect("a destination that decodes is accepted");
@@ -282,6 +286,20 @@ async fn req_in_4_withdrawals_refunds_and_other_networks_are_unaffected(pool: Pg
     // A withdrawal, as the core makes it from a redemption on the issuing network, to a payee on
     // an origin network (an attested one included), whatever the payee's spelling.
     for (i, network) in ["attested", "origin-a", "other-ss58"].iter().enumerate() {
+        // The redemption it is made from (migration 0153).
+        redemption_observed(
+            &pool,
+            "issuing",
+            i as i64,
+            "aa",
+            &format!("redeemer-{i}"),
+            &format!("7{i}"),
+            "asset-a",
+            "1000",
+            network,
+            "not-an-account",
+        )
+        .await;
         let sql = format!(
             "INSERT INTO transfers (bridge_reference, request_reference, kind, asset, amount, \
                  destination_network, destination, state, redeemer, on_chain_reference, \
