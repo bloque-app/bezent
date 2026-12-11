@@ -261,6 +261,19 @@ pub async fn start_signer_on(
     chain_id: u64,
     key: &str,
 ) -> (SignerLink, Lane) {
+    start_signer_with(connect, vault, network, chain_id, key, json!({})).await
+}
+
+/// As [`start_signer_on`], the network's declaration also carrying the members of `extra` (a
+/// fee ceiling tighter than the default, GHSA-4m53-4h57-cq3m).
+pub async fn start_signer_with(
+    connect: &PgConnectOptions,
+    vault: Contracts,
+    network: &str,
+    chain_id: u64,
+    key: &str,
+    extra: serde_json::Value,
+) -> (SignerLink, Lane) {
     let dir = temp_dir();
     let keys_path = dir.join("keys.json");
     std::fs::write(
@@ -282,18 +295,23 @@ pub async fn start_signer_on(
         allow: None,
     };
     let config_path = dir.join("signer.json");
-    std::fs::write(
-        &config_path,
-        serde_json::to_vec(&json!({
-            "socket": dir.join("s.sock"),
-            "callers": [{"name": caller.name, "uid": uid, "token_sha256": caller.token_sha256}],
-            "networks": [{"id": network, "environment": "test", "chain_id": chain_id,
+    let mut declared = json!({"id": network, "environment": "test", "chain_id": chain_id,
                           "cancel_max_fee_per_gas": MAX_FEE.to_string(),
                           // What a payout's bytes must name (audit must-fix 2).
                           "delivery": {"roles": vault.roles.to_string(),
                                        "multisend": vault.multisend.to_string(),
                                        "emitter": vault.emitter.to_string(),
-                                       "role": "bezent.delivery"}}],
+                                       "role": "bezent.delivery"}});
+    declared
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({
+            "socket": dir.join("s.sock"),
+            "callers": [{"name": caller.name, "uid": uid, "token_sha256": caller.token_sha256}],
+            "networks": [declared],
             "keys": {"backend": "file", "path": keys_path},
             // The cap is in the origin token's minor units: high enough for an 18-decimal token.
             "bindings": [{"key": key, "network": network, "purposes": ["payout", "cancel"],

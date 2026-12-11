@@ -43,12 +43,19 @@
       "environment": "production",
       "issuing": true,
       "contract_account": "0x0000000000000000000000000000000000000000000000000000000000000001",
-      "genesis": "0x4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b"
+      "genesis": "0x4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+      "max_tip": "0",
+      "max_ref_time": 250000000000,
+      "max_proof_size": 2097152,
+      "max_storage_deposit_limit": "1000000000000"
     },
     {
       "id": "polygon",
       "environment": "production",
       "chain_id": 137,
+      "max_fee_per_gas": "3000000000000",
+      "max_priority_fee_per_gas": "3000000000000",
+      "max_gas": 500000,
       "delivery": {
         "roles": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
         "multisend": "0x9641d764fc13c8b624c04430c7356c1c7c8102e2",

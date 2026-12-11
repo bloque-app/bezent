@@ -220,7 +220,9 @@ impl Driver {
                         value: 0,
                         ref_time: 1_000_000_000,
                         proof_size: 100_000,
-                        storage_deposit_limit: None,
+                        // A limit, as the Kreivo endpoint always sets one: the signer refuses a
+                        // call without one (GHSA-4m53-4h57-cq3m).
+                        storage_deposit_limit: Some(10_000_000_000),
                         data: call.clone(),
                         era: [0x05, 0x00],
                         nonce: u32::try_from(nonce).unwrap_or(u32::MAX),

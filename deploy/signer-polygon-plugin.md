@@ -47,6 +47,40 @@ Each caller's own configuration says the same from its side (`transport = "tls"`
 `server_name`, `ca_file` and its own `pki` role and name). The health check opens a TCP connection to the local
 listener. A complete signer configuration is `services/signer/fixtures/signer-central.json`.
 
+### Fee ceilings
+
+The signer bounds what a payout or a mint may spend on network costs, per network, so bytes that answer the order
+cannot burn the delivery key's native balance on fees. Every production network whose key signs a payout or a mint
+declares its ceilings; the signer refuses to start without them (a test network takes the defaults below for any it
+leaves out). Keep each ceiling at or above what the network's endpoint is configured to use, or the signer refuses
+the endpoint's own transactions.
+
+| Network | Field | Unit | Default (test networks) | Why |
+|---|---|---|---|---|
+| EVM, `payout` | `max_fee_per_gas` | wei, decimal string | `"3000000000000"` | the highest `gas.max_fee_per_gas` an EVM endpoint configuration declares |
+| EVM, `payout` | `max_priority_fee_per_gas` | wei, decimal string | `"3000000000000"` | the endpoint bounds the priority fee only by the max fee |
+| EVM, `payout` | `max_gas` | gas | `500000` | the highest `gas.max_gas` an EVM endpoint configuration declares |
+| issuing, `mint`/`refund-mint` | `max_tip` | planck, decimal string | `"0"` | the Kreivo endpoint never tips, and refuses a payload with a tip |
+| issuing, `mint`/`refund-mint` | `max_ref_time` | picoseconds | `250000000000` | the endpoint uses its dry run's weight plus 20 %, in the low billions for a mint |
+| issuing, `mint`/`refund-mint` | `max_proof_size` | bytes | `2097152` | likewise, about a hundred kilobytes for a mint |
+| issuing, `mint`/`refund-mint` | `max_storage_deposit_limit` | planck, decimal string | `"1000000000000"` | the dry run's deposit plus 20 %; about 0.0133 KSM on a first mint |
+
+```json
+{ "id": "polygon", "environment": "production", "chain_id": 137,
+  "max_fee_per_gas": "3000000000000", "max_priority_fee_per_gas": "3000000000000", "max_gas": 500000, … },
+{ "id": "kreivo", "environment": "production", "issuing": true,
+  "max_tip": "0", "max_ref_time": 250000000000, "max_proof_size": 2097152,
+  "max_storage_deposit_limit": "1000000000000", … }
+```
+
+A transaction past a ceiling is refused (`REQ-AR-3`), as a cancel past `cancel_max_fee_per_gas` is: nothing is
+signed, and the endpoint is told which ceiling and by how much. The endpoint records a `delivery-anomaly` for it, once per intent however
+often it retries (non-pausing: the transfer goes to review before its deadline; `deploy/runbooks/alerts.md`, "Over-ceiling
+refusal"). A production EVM network must declare a non-zero `max_priority_fee_per_gas` and `max_fee_per_gas`: the endpoint
+floors the tip (25 gwei on Polygon), so a zero ceiling would refuse every payout, and the signer refuses to start with one.
+Only the Kreivo `max_tip` may be `"0"`. Raise the ceiling with the endpoint's own bound, never past what the delivery account's
+float can pay.
+
 ### The Polygon key in the Vault signing plugin
 
 The key is created inside Vault by the secrets engine
