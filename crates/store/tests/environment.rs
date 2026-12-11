@@ -50,6 +50,7 @@ async fn req_ky_6_the_signer_role_runs_the_start_up_check(pool: PgPool) {
         .max_connections(1)
         .after_connect(|conn, _| {
             Box::pin(async move {
+                // role-switch-ok: a pool of its own that acts as the signer role for its whole life.
                 sqlx::query("SET ROLE bezent_signer")
                     .execute(conn)
                     .await
