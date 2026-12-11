@@ -64,6 +64,10 @@ const TABLES: &[&str] = &[
     "admin_actions",
     "deposit_conversions",
     "directing_code",
+    "other_token_ranges",
+    "other_token_gaps",
+    "admitted_token_history",
+    "evm_read_anomalies",
 ];
 
 async fn bezent_objects(pool: &PgPool) -> Vec<String> {

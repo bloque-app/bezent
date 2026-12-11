@@ -655,3 +655,135 @@ async fn ac_i1_2_a_signature_of_another_key_pauses_the_bridge(
     assert!(matches!(answer, Submitted::NotSigned(_)), "{answer:?}");
     assert_eq!(f.compromises().await, 1);
 }
+
+/// GHSA-36gm-47hq-pfx7: the priority fee is the lower of the two providers' answers, so one
+/// provider cannot push every payout's fee up to the cap; answers that differ, clamped, by more
+/// than the declared tolerance are unknown. Unknown prepares nothing: no dry run is recorded as
+/// failed, a later pass reads again, and the pass is counted as a read anomaly a person sees
+/// (review finding 2).
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_the_priority_fee_is_the_lower_and_a_large_disagreement_is_unknown(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let a = MockChain::new(CHAIN_ID, 5);
+    let b = a.fork();
+    let f = Fixture::with_chains(pool, connect, a, b).await;
+    // Provider b asks twenty times what a asks: clamped to four times the base fee (120 gwei), it
+    // is still 90 gwei from a's 30, beyond the tolerance of 25: unknown.
+    f.chain_b.set_priority_fee(600_000_000_000);
+    let order = f.order_payout(reference(1), beneficiary(), 700).await;
+    let prepared = f.submitter().prepare(order).await.unwrap();
+    assert!(
+        matches!(&prepared, Prepared::Unavailable(e) if e.contains("priority fee")),
+        "{prepared:?}"
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM prepared_transactions").await,
+        0,
+        "nothing is recorded, not even a failed dry run"
+    );
+    let anomalies: Vec<(String, String)> =
+        sqlx::query_as("SELECT network, kind FROM evm_read_anomalies ORDER BY id")
+            .fetch_all(&f.admin)
+            .await
+            .unwrap();
+    assert_eq!(
+        anomalies,
+        [("polygon".to_owned(), "priority-fee-disagreement".to_owned())]
+    );
+    let seen: Option<String> = sqlx::query_scalar(
+        "SELECT value::text FROM ops_observables() \
+         WHERE metric = 'evm_read_anomalies_last_hour' AND network = 'polygon'",
+    )
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(seen.as_deref(), Some("1"));
+    // b asks a third more than a: a's lower fee is the one paid.
+    f.chain_b.set_priority_fee(40_000_000_000);
+    let Prepared::Ready { message, .. } = f.submitter().prepare(order).await.unwrap() else {
+        panic!("not ready");
+    };
+    let tx = evm::decode_signing_payload(&message).unwrap();
+    assert_eq!(tx.max_priority_fee_per_gas, 30_000_000_000);
+    // Twice the base fee plus the lower priority fee, under the cap.
+    assert_eq!(tx.max_fee_per_gas, 2 * 30_000_000_000 + 30_000_000_000);
+}
+
+/// GHSA-36gm-47hq-pfx7 (review finding 2): the tip is clamped up to the network's floor and down
+/// to its multiple of the base fee, in both directions, whichever provider answers what; the floor
+/// wins when the two cross; a base fee of zero bounds nothing above; and answers that differ,
+/// clamped, by more than the tolerance are unknown, by up to it the lower.
+#[tokio::test]
+async fn ghsa_36gm_the_priority_fee_is_clamped_both_ways_and_held_to_the_tolerance() {
+    use bezent_evm_endpoint::pair::{Pair, Read};
+    use bezent_evm_endpoint::rpc::mock::MockRpc;
+    const GWEI: u128 = 1_000_000_000;
+    let policy = common::fee_policy();
+    let (a, b) = (MockChain::new(CHAIN_ID, 1), MockChain::new(CHAIN_ID, 1));
+    let pair = Pair {
+        a: MockRpc::new("a", &a),
+        b: MockRpc::new("b", &b),
+    };
+    let fee = |x: u128, y: u128, base: u128| {
+        a.set_priority_fee(x);
+        b.set_priority_fee(y);
+        let pair = &pair;
+        async move { pair.priority_fee(base, &policy).await }
+    };
+    // Up: both answer nothing (or one lies low): the floor, never a tip that does not land.
+    assert_eq!(fee(0, 0, 30 * GWEI).await, Ok(25 * GWEI));
+    assert_eq!(fee(0, 30 * GWEI, 30 * GWEI).await, Ok(25 * GWEI));
+    assert_eq!(fee(30 * GWEI, 1, 30 * GWEI).await, Ok(25 * GWEI));
+    // Down: both answer a thousand gwei over a base fee of 30: four times the base fee.
+    assert_eq!(
+        fee(1_000 * GWEI, 1_000 * GWEI, 30 * GWEI).await,
+        Ok(120 * GWEI)
+    );
+    // The floor wins when four times the base fee is below it.
+    assert_eq!(fee(50 * GWEI, 50 * GWEI, GWEI).await, Ok(25 * GWEI));
+    // No base fee: nothing bounds it above but the lower answer (and the cap, at preparation).
+    assert_eq!(fee(50 * GWEI, 60 * GWEI, 0).await, Ok(50 * GWEI));
+    // The tolerance, on the clamped answers: 20 gwei apart is one fee, the lower; 30 is unknown.
+    assert_eq!(fee(30 * GWEI, 50 * GWEI, 30 * GWEI).await, Ok(30 * GWEI));
+    assert!(matches!(
+        fee(30 * GWEI, 60 * GWEI, 30 * GWEI).await,
+        Err(Read::Disagree(_))
+    ));
+    // One answers nothing, the other a fortune: 25 against 120 gwei once clamped, unknown.
+    assert!(matches!(
+        fee(0, 1_000 * GWEI, 30 * GWEI).await,
+        Err(Read::Disagree(_))
+    ));
+}
+
+/// GHSA-36gm-47hq-pfx7 (review finding 2): a cancel's tip inherits the clamp. Both providers
+/// answer a tip of nothing: the payout pays the floor (25 gwei), and its cancel an eighth more than
+/// the payout, never less than the floor.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_36gm_a_cancel_inherits_the_priority_fee_floor(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let f = Fixture::new(pool, connect, 5).await;
+    f.chain.set_priority_fee(0);
+    let (signed, _) = f.signed_payout(reference(3), 700).await;
+    let message: Vec<u8> =
+        sqlx::query_scalar("SELECT message FROM prepared_transactions ORDER BY id LIMIT 1")
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    let payout = evm::decode_signing_payload(&message).unwrap();
+    assert_eq!(payout.max_priority_fee_per_gas, 25_000_000_000);
+    let order = f.order_cancel(signed).await;
+    let Prepared::Ready { message, .. } = f.submitter().prepare(order).await.unwrap() else {
+        panic!("the cancel is not ready");
+    };
+    let cancel = evm::decode_signing_payload(&message).unwrap();
+    assert_eq!(
+        cancel.max_priority_fee_per_gas,
+        25_000_000_000 + 25_000_000_000 / 8 + 1
+    );
+    assert!(cancel.max_fee_per_gas >= 30_000_000_000 + cancel.max_priority_fee_per_gas);
+}

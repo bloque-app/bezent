@@ -116,12 +116,15 @@ deployment):
 | `observer_lag_estimate_seconds` | above 60 s for a network (alert); missing data is a breach. An **estimate** (see below) | `NFR-6` |
 | `reserve_equation_age_seconds` | older than three evaluations (the check runs each minute) | `NFR-5` |
 | `reserve_equation_outcome` | 1 (diverges) at once; 2 (could not be made, or blind: amendment 0028) only when it lasts longer than the blind bound (`networks.reserve_blind_page_seconds`, ten minutes by default), or a cold start and every catch-up alarm before the core's own `reserve-blind` page would | `INV-1`, `REQ-IC-2` |
-| `open_gaps` | above 0 | `REQ-ST-6`, `REQ-OB-3` |
+| `open_gaps` | above 0. If it holds on one block and the endpoint restarts in a loop, see "A one-block gap that never reads", below | `REQ-ST-6`, `REQ-OB-3` |
 | `oldest_nonfinal_transfer_age_seconds` | above the route's completion budget | `NFR-2` |
 | `unknown_legs_oldest_age_seconds` | above the route's deadline | `REQ-RV-1` |
 | `unassociated_arrivals_oldest_age_seconds`, `reviews_oldest_age_seconds` | above one business day | `REQ-IN-6`, `REQ-RV-1` |
 | `undelivered_notifications_oldest_age_seconds`, `dead_notifications` | growing, above 0 | `REQ-ST-5` |
 | `fee_short_transfers` | above 0 | `CND-FeeShort` |
+| `evm_read_anomalies_last_hour` (dimension `Network`; EVM origin networks) | above 0. What the EVM endpoint read and could not use in the trailing hour: its pair's priority fees further apart than the declared tolerance (nothing is prepared on such a pass), or a gap of the other tokens' stream given up after its tries. `SELECT kind, detail, recorded_at FROM evm_read_anomalies ORDER BY id DESC` says which (migration 0152) | `REQ-ST-6`, `DEC-12` |
+| `other_token_open_gaps` (dimension `Network`) | growing: blocks whose other tokens' transfers to the vault (`REQ-IN-6`) are not read yet. They never hold the watermark or a proof; each is retried hourly, a gap of more than one block that fails again is split in halves, and a one-block gap is given up after its tries | `REQ-ST-6`, `REQ-IN-6` |
+| `other_token_lag_blocks` (dimension `Network`; EVM origin networks) | above 1 800 for 30 minutes (about an hour of blocks on a 2-second network): the other tokens' stream has stopped or cannot keep up with the watermark, so other tokens' arrivals (`REQ-IN-6`, refunds) are not being recorded. It never holds the watermark or a proof. A stream that reads nothing records its failed ranges as gaps and moves on, so a stall here means it does not run at all: it runs only in a pass that reached the final point, so a watermark walk that keeps failing stops it too. Check the endpoint's `REQ-IN-6` and `REQ-OB-3` log lines and `other_budget_ms` (migration 0152) | `REQ-ST-6`, `REQ-IN-6` |
 | `fee_position_amount` | the floor is in the core's configuration and the core pages on it (`fee-position-low`, below); this alarm is for **missing data**, which the page does not cover: a breach. Every network | `REQ-ST-6`, `REQ-TR-5` |
 | `fee_position_age_seconds` | growing without bound: the endpoint is not recording a reading | `REQ-ST-6` |
 | `pauses_in_force` | above 0 (information). Pauses only (`kind = 'pause'`); holds are apart since amendment 0028 | `REQ-GV-1` |
@@ -146,6 +149,24 @@ submissions are shut because the gate cannot be judged`). **None of these lines 
 page**; the alarm is on the metric, and the operator reads the reason in the log. A closed gate is not a fault of the
 endpoint: live minting needs governance to set the delivery role to the lane's account, and a runtime whose format the
 endpoint does not write needs a build that knows it.
+
+**A one-block gap that never reads** (`open_gaps` above 0 and `observer_lag_estimate_seconds` growing, on an EVM network;
+GHSA-36gm-47hq-pfx7, review rw-36gm F2). The endpoint reads the watched tokens' `Transfer`s to the vault, and a
+block can carry more of them than a provider will answer in one `eth_getLogs` response: a contract can emit about
+10 000 to 15 000 zero-value `Transfer`s of the admitted token in one block for a few native tokens, and many providers
+cap a response at 10 000 results. Every pair that holds such a provider then fails on that block, forever: the range is
+halved down to the one block, recorded as a gap, tried again on each pass, and the watermark, the proofs and the
+health check wait behind it. Nothing admitted is skipped (it fails closed); the endpoint restarts in a loop. **Confirm
+it is this case, not an outage:** (1) the endpoint's log shows the same one block (`first` equal to `last`) recorded
+as a gap (`REQ-OB-3`) on every pass, its reason the provider's own error text (a message about too many results, a
+response too large or a limit exceeded), while the other blocks read; (2) the gap row (`observation_gaps`, not
+readable by the operator login: take it from the deployment's own notes) names that one block and does not move;
+(3) the same block asked of a provider with no result cap, from a workstation, returns thousands of logs, almost all
+`Transfer(*, vault)` of the admitted token with a value of zero. **Remedy:** add a provider with a higher result cap
+or none (a dedicated node of ours, or a plan with no cap) to the network's provider list so that every pair holds
+one, and restart the endpoint; the gap fills on its next pass and the watermark moves. Do not remove the cross-check
+between a pair's two providers to get past it. A node of our own is the durable fix; the code has no fallback for a
+block no provider answers whole.
 
 `observer_lag_estimate_seconds` is an **estimate** of `NFR-6`'s quantity, the distance between an observer and its network's
 own final head. The store never holds the network's head, only the heads the endpoint recorded, so the value is the clock
