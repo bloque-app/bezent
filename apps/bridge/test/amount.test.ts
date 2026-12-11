@@ -48,7 +48,10 @@ describe('checkAmount', () => {
   });
 
   it('refuses more than the balance', () => {
-    expect(checkAmount(2_000_000n, USDC, 1_999_999n).ok).toBe(false);
+    const over = checkAmount(2_000_000n, USDC, 1_999_999n);
+    expect(over.ok).toBe(false);
+    // The balance is the limit, not a cap on deposits: the message says so.
+    expect(!over.ok && over.reason).toBe('Your wallet has 1.999999 USDC. Add USDC to deposit more.');
     expect(checkAmount(2_000_000n, USDC, 2_000_000n).ok).toBe(true);
   });
 });
