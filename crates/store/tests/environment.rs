@@ -38,3 +38,28 @@ async fn req_ky_6_a_test_named_row_off_its_pin_counts_as_production(pool: PgPool
         );
     }
 }
+
+/// The signer runs this check at start-up with its own login, which acts as `bezent_signer`
+/// (REQ-AR-3): its role must be able to read what the check reads (migrations 0055 and 0154). The
+/// v0.5.3 signer stopped in production with "permission denied for table networks" because the
+/// check read `backend` and the role held `network` alone.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn req_ky_6_the_signer_role_runs_the_start_up_check(pool: PgPool) {
+    let options = (*pool.connect_options()).clone();
+    let signer = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE bezent_signer")
+                    .execute(conn)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .connect_with(options)
+        .await
+        .unwrap();
+    environment::production_networks(&signer)
+        .await
+        .expect("the signer's role runs its start-up environment check");
+}

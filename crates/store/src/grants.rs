@@ -319,7 +319,8 @@ pub const MATRIX: &[(&str, &str, &[&str])] = &[
     // order's asset is paid in, and which signing intent a signed transaction is of (a cancel's
     // target), to compare the bytes it decodes with the core's order. Since 0125 (amendment 0022,
     // A1b) it asks whether a pause holds the intent, through a definer function, and reads
-    // neither `pauses` nor `transfers`. Nothing else (REQ-AR-3).
+    // neither `pauses` nor `transfers`. Since 0154 it reads a network's `backend` too, which its
+    // start-up environment check reads (REQ-KY-6). Nothing else (REQ-AR-3).
     (
         crate::SIGNER_ROLE,
         "SELECT",
@@ -327,7 +328,7 @@ pub const MATRIX: &[(&str, &str, &[&str])] = &[
             "admitted_tokens",
             "event_log(seq)",
             "intents",
-            "networks(network)",
+            "networks(network,backend)",
             "prepared_transactions",
             "signatures",
             "signed_transactions(id,intent_id)",
