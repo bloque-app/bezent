@@ -18,9 +18,8 @@ path = "src/main.rs"
 
 [features]
 default = ["light-client"]
-# Kreivo through subxt with an embedded smoldot light client (PLAN DEC-5): smoldot-light 2.x, from
-# aledgent's fork with the child-trie-root fix (aledgent#121), pinned by commit in the workspace's
-# `[patch.crates-io]`. Without it the crate builds its logic and the in-memory chain only, which is
+# Kreivo through subxt with an embedded smoldot light client (PLAN DEC-5): smoldot-light 5.x
+# from crates.io, which carries the child-trie-root fix (smoldot#3395; aledgent#121). Without it the crate builds its logic and the in-memory chain only, which is
 # what every test here runs against: no test reaches a real network.
 light-client = [
     "dep:subxt",
@@ -55,10 +54,10 @@ toml = "0.8"
 tracing = "0.1"
 # `reconnecting-rpc-client`: one long-lived connection per history source, re-opened with backoff (issue #49).
 subxt = { version = "0.44", optional = true, features = ["reconnecting-rpc-client"] }
-smoldot-light = { version = "2.1", optional = true }
-# The same patched library smoldot-light is built on (`[patch.crates-io]`), for verifying what a history source
+smoldot-light = { version = "5", optional = true }
+# The same library smoldot-light is built on, for verifying what a history source
 # serves: header hashes, storage proofs and extrinsics roots (issue #49).
-smoldot = { version = "4", default-features = false, optional = true }
+smoldot = { version = "7", default-features = false, optional = true }
 scale-value = { version = "0.18", optional = true }
 # Not used directly: smoldot uses ed25519-zebra's batch verifier, which 4.2 moved behind its
 # `alloc` feature without smoldot asking for it (as in aledgent's settle).

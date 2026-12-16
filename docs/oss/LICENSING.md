@@ -48,8 +48,8 @@ on test databases). `REUSE.toml` adds the copyright line; `tools/oss/spdx.py` sk
 
 ### 4.1 Light client
 
-`smoldot` and `smoldot-light` (GPL-3.0-or-later WITH Classpath-exception-2.0), from `bloque-app/smoldot` pinned by
-commit (`Cargo.toml`), link into `services/kreivo-endpoint`. The exception allows linking into an independent module
+`smoldot` and `smoldot-light` (GPL-3.0-or-later WITH Classpath-exception-2.0), from crates.io (smoldot 7.0.0,
+smoldot-light 5.0.0), link into `services/kreivo-endpoint`. The exception allows linking into an independent module
 under any licence; the services are GPL-3.0-or-later, which is compatible.
 
 ### 4.2 Foundry libraries
@@ -68,9 +68,8 @@ GPL-3.0-or-later, the combination is distributed under GPL-3.0-only, the narrowe
 Checked on 2026-11-16 for `T-018-12` (amendment 0029, Open 12), against the build of `apps/bridge` at that date.
 
 - **What ships.** The npm package `smoldot` 3.7.0, which `polkadot-api` 2.1.8 pulls in through
-  `@polkadot-api/smoldot` (0.4.9, pinned in `apps/bridge/package.json` with an npm override), licensed `GPL-3.0-or-later WITH Classpath-exception-2.0`. It is upstream smoldot, not
-  `bloque-app/smoldot` (§4.1): the fork's fix is for dry runs of contract calls that write child storage, and the app
-  only reads storage. It is bundled, as WebAssembly inside JavaScript, into the light client's worker
+  `@polkadot-api/smoldot` (0.4.9, pinned in `apps/bridge/package.json` with an npm override), licensed `GPL-3.0-or-later WITH Classpath-exception-2.0`. It is upstream smoldot, as the
+  endpoint's now is (§4.1). It is bundled, as WebAssembly inside JavaScript, into the light client's worker
   (`assets/smoldot_worker-*.js`), a file of its own that the page starts and talks to by messages through smoldot's
   public API. Unmodified.
 - **The exception.** Classpath-exception-2.0 lets the copyright holders' library be linked with independent modules

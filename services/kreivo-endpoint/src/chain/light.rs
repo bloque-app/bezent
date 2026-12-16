@@ -3,14 +3,14 @@
 //! Kreivo through subxt over the embedded smoldot light client (feature `light-client`; PLAN
 //! `DEC-5`).
 //!
-//! **The light client** is smoldot-light 2.x behind subxt's [`RpcClientT`], as aledgent's settle
+//! **The light client** is smoldot-light 5.x behind subxt's [`RpcClientT`], as aledgent's settle
 //! adapter runs it (`services/settle/src/chain/light.rs`, from which [`LightRpc`] is taken): one
 //! smoldot client, the relay chain added first and Kreivo against it, and a task that routes each
 //! JSON-RPC response to its request and each notification to its subscription. The workspace
-//! builds smoldot from aledgent's fork, pinned by commit (`[patch.crates-io]`): released smoldot
-//! recalculates the root of every child trie a runtime call wrote, which the node's call proof does
-//! not cover, so a dry run of a call that writes contract storage failed (aledgent#121). Every
-//! mint writes the contract's storage.
+//! builds released smoldot (7) and smoldot-light (5) from crates.io. Before smoldot#3395, smoldot
+//! recalculated the root of every child trie a runtime call wrote, which the node's call proof
+//! does not cover, so a dry run of a call that writes contract storage failed (aledgent#121); that
+//! fix is released. Every mint writes the contract's storage.
 //!
 //! **Nothing is trusted from a node**: smoldot verifies the relay-chain-finalised head itself
 //! (GRANDPA), and every storage read and runtime call it answers is checked against a proof. The
@@ -102,6 +102,11 @@ impl WarmUp {
     }
 }
 
+/// How many submitted transactions smoldot-light holds until they finalize (smoldot-light 5 made
+/// the cap a required setting; the wasm node's default is 64). The only client is this endpoint's
+/// own, so the cap is raised well above one finality delay of mints.
+const MAX_PENDING_TRANSACTIONS: NonZero<u32> = NonZero::new(1024).unwrap();
+
 type Client = smoldot_light::Client<Arc<DefaultPlatform>, ()>;
 type Notifications = mpsc::UnboundedSender<Result<Box<RawValue>, RpcError>>;
 
@@ -177,8 +182,8 @@ fn error_of(raw: &RawValue) -> RpcError {
 
 impl LightRpc {
     /// The light client's bootstrap state of the relay chain (when there is one) and of Kreivo: the
-    /// phase, the peers and the stall verdict, current first and then at each change (the pinned
-    /// smoldot fork's lifecycle service).
+    /// phase, the peers and the stall verdict, current first and then at each change (smoldot-light's
+    /// lifecycle service).
     pub fn lifecycle(&self) -> Vec<smoldot_light::lifecycle_service::Subscription> {
         let client = lock(&self.inner.client);
         self.inner
@@ -207,6 +212,7 @@ impl LightRpc {
                         potential_relay_chains: std::iter::empty(),
                         json_rpc: smoldot_light::AddChainConfigJsonRpc::Disabled,
                         statement_protocol_config: None,
+                        max_pending_transactions: MAX_PENDING_TRANSACTIONS,
                     })
                     .map_err(|e| format!("the relay chain: {e}"))?;
                 Some(added.chain_id)
@@ -224,6 +230,7 @@ impl LightRpc {
                     max_subscriptions: u32::MAX,
                 },
                 statement_protocol_config: None,
+                max_pending_transactions: MAX_PENDING_TRANSACTIONS,
             })
             .map_err(|e| format!("the chain: {e}"))?;
         let mut responses = added

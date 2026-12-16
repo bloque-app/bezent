@@ -54,15 +54,6 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 trybuild = "1"
 
-# The Kreivo endpoint's light client (F-007, PLAN DEC-5): smoldot and smoldot-light from aledgent's fork,
-# bloque-app/smoldot, pinned by commit, as aledgent's workspace pins them. Released smoldot recalculates, once a runtime call
-# has finished, the root of every child trie the call wrote, which a node's call proof does not cover, so
-# a dry run of a contract call that writes child storage failed (aledgent#121; aledgent F-027 NOTES,
-# decisions 42 and 43). bezent's contract writes child storage on every mint.
-[patch.crates-io]
-smoldot = { git = "https://github.com/bloque-app/smoldot", rev = "67ad6c379d271be27b5cdd841dcf0d321668d30d" }
-smoldot-light = { git = "https://github.com/bloque-app/smoldot", rev = "67ad6c379d271be27b5cdd841dcf0d321668d30d" }
-
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
