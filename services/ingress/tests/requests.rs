@@ -352,6 +352,41 @@ async fn err_invalid_destination_a_raw_key_destination_is_taken_in(pool: PgPool)
     assert_eq!(answer["state"], "Accepted", "{answer}");
     assert_eq!(answer["destination"]["address"], BOB_RAW, "{answer}");
 
+    // The ingress and the store's decode (`issuing_account`, which migration 0080 holds a
+    // deposit's destination to) agree on every form: what one takes, the other takes.
+    let bob_raw_upper = format!("0x{}", BOB_RAW[2..].to_ascii_uppercase());
+    let table: [(&str, bool); 7] = [
+        (BOB, true),
+        (BOB_RAW, true),
+        (bob_raw_upper.as_str(), true),
+        (&BOB_RAW[..65], false),
+        (&BOB_RAW[2..], false),
+        ("0x52908400098527886e0f7030069857d2e4169ee7", false),
+        (
+            "0X8eaf04151687736326c9fea17e25fc5287613693c912909cb226aa4794f26a48",
+            false,
+        ),
+    ];
+    for (n, (address, expected)) in (100..).zip(table) {
+        let decodes: bool = sqlx::query_scalar("SELECT issuing_account($1) IS NOT NULL")
+            .bind(address)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(decodes, expected, "the store on {address:?}");
+        let mut body = deposit_body(&format!("ref-table-{n}"), arrival(&pool, n, 1_000).await);
+        body["destination"] = json!({ "network": ISSUING, "address": address });
+        let (_, answer) = ingress.post("/v0/deposits", ALPHA, &body).await;
+        if expected {
+            assert_eq!(
+                answer["state"], "Accepted",
+                "the ingress on {address:?}: {answer}"
+            );
+        } else {
+            assert_refused(&answer, "ERR-InvalidDestination");
+        }
+    }
+
     // 63 hex digits, and an EVM address on the issuing network: malformed.
     for (block, address) in
         (2..).zip([&BOB_RAW[..65], "0x52908400098527886e0f7030069857d2e4169ee7"])
@@ -1710,14 +1745,23 @@ async fn req_in_5_an_entry_in_any_spelling_names_one_account_for_any_spelling_as
         .await;
         assert_eq!(accounts, 1, "entry {n}");
     }
-    // Asked in each SS58 spelling the ingress takes.
-    for (n, asked) in (1..).zip([ISSUING_ADDRESS, ISSUING_ADDRESS_OTHER_PREFIX]) {
+    // Asked in each spelling the ingress takes: SS58 under either prefix, and `0x` with the key's
+    // hex digits in either case (#173).
+    let alice_raw_upper = format!("0x{}", ALICE_RAW[2..].to_ascii_uppercase());
+    for (n, asked) in (1..).zip([
+        ISSUING_ADDRESS,
+        ISSUING_ADDRESS_OTHER_PREFIX,
+        ALICE_RAW,
+        alice_raw_upper.as_str(),
+    ]) {
         assert_refused(
             &deposit_to(&ingress, &pool, n, asked).await,
             "ERR-InvalidDestination",
         );
     }
     let ok = deposit_to(&ingress, &pool, 10, BOB).await;
+    assert_eq!(ok["state"], "Accepted", "{ok}");
+    let ok = deposit_to(&ingress, &pool, 11, BOB_RAW).await;
     assert_eq!(ok["state"], "Accepted", "{ok}");
 }
 
@@ -1728,7 +1772,7 @@ async fn req_in_5_a_raw_key_entry_is_the_account_of_its_ss58_spelling(pool: PgPo
     let stored: String =
         common::scalar(&pool, "SELECT encode(account, 'hex') FROM ledger_accounts").await;
     assert_eq!(stored, &ALICE_RAW[2..]);
-    for (n, asked) in (1..).zip([ISSUING_ADDRESS, ISSUING_ADDRESS_OTHER_PREFIX]) {
+    for (n, asked) in (1..).zip([ISSUING_ADDRESS, ISSUING_ADDRESS_OTHER_PREFIX, ALICE_RAW]) {
         assert_refused(
             &deposit_to(&ingress, &pool, n, asked).await,
             "ERR-InvalidDestination",

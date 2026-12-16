@@ -57,7 +57,8 @@ source of truth (`REQ-ST-4`, `REQ-ST-5`), and no requester may need a webhook to
    arrival; a refusal of one is an answer alone (choice 2).
 8. **Destinations:** a deposit's on the issuing network; its refund destination on the arrival's network
    (`REQ-OT-4`); an unassociated arrival's refund on its own network; a withdrawal's refund destination on the issuing
-   network (`REQ-RF-4`). Formats: `evm`, `ss58` (checksum verified), `opaque`.
+   network (`REQ-RF-4`). Formats: `evm`, `ss58` (an SS58 address, checksum verified, or `0x` and the account's 64 hex
+   digits, as the core's canonical account and the store's `issuing_account` take it; #173), `opaque`.
 9. **A withdrawal's extras** are added once per withdrawal, by the first request that reaches it with the
    `withdrawal` grant; a second is `ERR-SourceConsumed`. That request links the withdrawal to its requester, which is
    what lets the requester read it. The withdrawal's row is locked first and what the extras are checked against is
