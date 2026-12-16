@@ -198,7 +198,7 @@ describe('the redeem form', () => {
     expect(refusal(paused, a)).toBe('Redemptions are paused (redemptions of Here(101)).');
     expect(refusal(facts({ backends: [{ kind: 'evm', chainId: 8453n }] }), a)).toMatch(/does not declare the backend Evm \{ chain_id: 137 \}/);
     expect(refusal(facts(), { ...a, amount: 999_999n })).toBe('The route’s redemption minimum is 1 bUSDC.');
-    expect(refusal(facts(), { ...a, amount: 10_000_001n })).toBe('This account holds 10 bUSDC.');
+    expect(refusal(facts(), { ...a, amount: 10_000_001n })).toBe('Your account has 10 bUSDC. Add bUSDC to redeem more.');
     expect(refusal(facts({ assetStatus: 'Frozen' }), a)).toMatch(/frozen/);
     expect(refusal(facts(), { ...a, amount: 9_000_000n, whole: true })).toMatch(/balance moved since the review/);
     expect(refusal(facts(), { ...a, amount: 10_000_000n, whole: true })).toBeUndefined();
