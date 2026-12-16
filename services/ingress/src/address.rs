@@ -5,16 +5,21 @@
 //! The check is of form only. Whether the issuing network will accept a mint to it is never
 //! checked (`REQ-IN-9`).
 
-use blake2::{Blake2b512, Digest};
+use bezent_core::canonical_account;
 
 /// The longest destination taken, in bytes.
 const MAX_LEN: usize = 256;
 
 /// Whether `address` is well formed for a network whose address format is `format`.
+///
+/// `ss58` takes exactly what the rest of bezent takes as an account of that format
+/// (`bezent_core::canonical_account`, and the store's `issuing_account`): an SS58 address of a
+/// 32-byte account under a one- or two-byte prefix, checksum verified, or `0x` and 64 hex digits.
+/// Before, the ingress alone refused the hex form, which the store and the core accept (#173).
 pub fn well_formed(format: &str, address: &str) -> bool {
     match format {
         "evm" => evm(address),
-        "ss58" => ss58(address),
+        "ss58" => canonical_account("ss58", address).is_some(),
         "opaque" => opaque(address),
         _ => false,
     }
@@ -47,25 +52,6 @@ fn eip55(hex: &str) -> bool {
     })
 }
 
-/// An SS58 address of a 32-byte account: a one- or two-byte network prefix, the account, and the
-/// two-byte checksum (BLAKE2b-512 of `SS58PRE` and the rest).
-fn ss58(address: &str) -> bool {
-    let Ok(bytes) = bs58::decode(address).into_vec() else {
-        return false;
-    };
-    let prefix_len = match (bytes.len(), bytes.first()) {
-        (35, Some(b)) if *b < 64 => 1,
-        (36, Some(b)) if (64..128).contains(b) => 2,
-        _ => return false,
-    };
-    let (body, checksum) = bytes.split_at(bytes.len() - 2);
-    debug_assert_eq!(body.len(), prefix_len + 32);
-    let mut h = Blake2b512::new();
-    h.update(b"SS58PRE");
-    h.update(body);
-    h.finalize()[..2] == *checksum
-}
-
 /// Anything printable, without spaces, of bounded length.
 fn opaque(address: &str) -> bool {
     !address.is_empty()
@@ -92,6 +78,43 @@ mod tests {
             "ss58",
             "0x0000000000000000000000000000000000000001"
         ));
+    }
+
+    /// #173: the ingress takes an account of an `ss58` network in exactly the forms the core's
+    /// canonical account (and so the store's declared list and `issuing_account`) takes.
+    #[test]
+    fn err_invalid_destination_ss58_agrees_with_the_canonical_account() {
+        // Alice's public key, the account behind ALICE.
+        const ALICE_HEX: &str =
+            "0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d";
+        let table: &[(&str, bool)] = &[
+            (ALICE, true),
+            (ALICE_HEX, true),
+            (
+                &ALICE_HEX.to_ascii_uppercase().replacen("0X", "0x", 1),
+                true,
+            ),
+            // 63 and 65 hex digits, an EVM address, no prefix, a non-hex digit, empty.
+            (&ALICE_HEX[..65], false),
+            (&format!("{ALICE_HEX}0"), false),
+            ("0x52908400098527886e0f7030069857d2e4169ee7", false),
+            (&ALICE_HEX[2..], false),
+            (&ALICE_HEX.replacen('d', "g", 1), false),
+            ("", false),
+        ];
+        for (address, expected) in table {
+            assert_eq!(well_formed("ss58", address), *expected, "{address}");
+            assert_eq!(
+                canonical_account("ss58", address).is_some(),
+                *expected,
+                "the core disagrees on {address}"
+            );
+        }
+        assert_eq!(
+            canonical_account("ss58", ALICE),
+            canonical_account("ss58", ALICE_HEX),
+            "both forms name the same account"
+        );
     }
 
     #[test]
