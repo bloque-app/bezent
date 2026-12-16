@@ -165,6 +165,12 @@ fn deploy_directed(anvil: &Anvil, vault: Address) -> Address {
             "--private-key",
             DEPLOYER_KEY,
             "--broadcast",
+            // Legacy pricing: forge then asks the fork for its gas price, which anvil answers itself.
+            // An EIP-1559 estimate asks for fee history with reward percentiles, which anvil forwards
+            // upstream for the pinned block, and the public BNB Chain fallback has refused that for
+            // historical blocks since mid-December 2026 ("invalid block range"). What these tests
+            // check does not depend on the deployment's transaction type.
+            "--legacy",
             "--json",
             "--constructor-args",
             &anvil.net.token().to_string(),
@@ -659,6 +665,12 @@ fn deploy(anvil: &Anvil, lane: Address) -> Vault {
             "--rpc-url",
             &anvil.url("127.0.0.1"),
             "--broadcast",
+            // Legacy pricing: forge then asks the fork for its gas price, which anvil answers itself.
+            // An EIP-1559 estimate asks for fee history with reward percentiles, which anvil forwards
+            // upstream for the pinned block, and the public BNB Chain fallback has refused that for
+            // historical blocks since mid-December 2026 ("invalid block range"). What these tests
+            // check does not depend on the deployment's transaction type.
+            "--legacy",
             "--private-key",
             DEPLOYER_KEY,
             "--json",
