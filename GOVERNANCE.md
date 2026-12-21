@@ -19,7 +19,8 @@ change.
 
 ## How decisions are made
 
-- **Code and documentation.** A pull request is merged when a maintainer approves it and CI passes. Maintainers work by
+- **Code and documentation.** A pull request into `develop` is merged when CI passes. `develop` is promoted to
+  `main` by a pull request that the code owners approve; that is where review by hand happens. Maintainers work by
   lazy consensus: a change that nobody objects to within a reasonable review window may be merged. An objection must
   give a reason that can be acted on.
 - **Plan changes.** A change to `PLAN.md` or to a decision `DEC-*` needs a maintainer's approval and must not

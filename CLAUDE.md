@@ -91,7 +91,9 @@ cites the decision it applies. Never apply an unruled decision, not even provisi
   never `git add -A` in a checkout where helpers build.
 - **Scope.** Never edit `SPEC.md` or `PLAN.md` unless the task says so. On a spec gap, stop and propose an amendment.
   Work inside one feature directory at a time.
-- **Merging.** Only when the task says so, with CI green, after rebasing on the current base.
+- **Merging.** Pull requests target `develop` and merge on their own when the required checks pass
+  (`CONTRIBUTING.md`, "Pull requests"); never merge one by hand past a failing check. The promotion of `develop` to
+  `main`, and anything that releases or deploys, only when the task says so, after the code owners' review.
 - **Tracking.** One GitHub issue per feature (title `F-NNN · name`; issue numbers do not equal feature numbers), milestones
   `M-0`…`M-5` as in `PLAN.md` §5. Every pull request names its issue (`Closes #N` or `Part of #N`) and carries the
   milestone.

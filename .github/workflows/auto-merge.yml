@@ -1,0 +1,38 @@
+# Copyright (c) 2026 Pagos Cube LLC
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+name: Auto-merge into develop
+
+# A pull request into develop merges on its own once the checks develop's ruleset requires pass
+# (CONTRIBUTING.md, "Pull requests"). Review by hand happens once, at the promotion of develop to main,
+# under main's protection: code owners, signed commits, and the release gate on the tag.
+#
+# Only pull requests from branches of this repository, and not drafts. A fork's pull request gets a
+# read-only token here, and a maintainer merges it. To hold a pull request, mark it as a draft or run
+# `gh pr merge --disable-auto`; a later push does not turn auto-merge back on.
+#
+# The merge is a merge commit, so the commits keep their own signatures and their sign-off, which the DCO
+# check reads again when develop is promoted to main.
+
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, reopened, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  enable:
+    name: enable auto-merge
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft &&
+      github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge when the required checks pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --merge "$PR"

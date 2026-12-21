@@ -90,10 +90,12 @@ equal by hand, and an empty or missing list fails the gate. Reading the teams li
 Files cannot do these; they are repository settings, and the maintainers' to change. Until they are made, the gate
 is a report: it runs, but nothing stops a release it fails, and a release commit can change the gate it is judged by.
 
-1. **`main` and `develop`** (ruleset or branch protection): require pull requests with a review by the code owners
+1. **`main`** (ruleset or branch protection): require pull requests with a review by the code owners
    (this is what makes `CODEOWNERS` bind, including the lines for `tools/ci/`, `release-gate.yml`, the incident classes the gate reads
    (`notes/BRIDGE-REQUIREMENTS.md`) and `CODEOWNERS` itself); dismiss stale approvals; require the checks of `release/gate.toml` that run on pull
    requests, above all `criteria map and release gate self-test`; no bypass actors, and `enforce_admins` on.
+   **`develop`** requires pull requests and the same checks, with no review: pull requests merge there when CI passes,
+   and the code owners review everything `develop` brings to `main` at the promotion.
 2. **Tags `v*`** (tag ruleset): creation, update and deletion limited to named people, so that the tag the gate
    judges cannot be moved after it passes.
 3. **A consumer of the result.** `images.yml` (`publish`, on `main`) and any mainnet deployment should run only
