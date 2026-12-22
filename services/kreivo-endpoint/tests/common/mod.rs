@@ -108,6 +108,16 @@ pub struct Fixture {
 impl Fixture {
     /// Builds the fixture, with chain blocks `1..=blocks` produced and final.
     pub async fn new(pool: PgPoolOptions, connect: PgConnectOptions) -> Fixture {
+        Self::with_network(pool, connect, serde_json::json!({})).await
+    }
+
+    /// As [`Fixture::new`], with `extra` fields merged into the signer's declaration of the
+    /// issuing network (for instance a fee ceiling below what a mint carries).
+    pub async fn with_network(
+        pool: PgPoolOptions,
+        connect: PgConnectOptions,
+        extra: serde_json::Value,
+    ) -> Fixture {
         let admin = bezent_store::login::guard(pool)
             .connect_with(connect.clone())
             .await
@@ -145,15 +155,21 @@ impl Fixture {
             allow: None,
         };
         let config_path = dir.join("signer.json");
+        let mut network = serde_json::json!({
+            "id": NETWORK, "environment": "test", "issuing": true,
+            "contract_account": format!("0x{}", hex::encode(CONTRACT)),
+            // What a mint's bytes must carry (audit must-fix 2).
+            "genesis": format!("0x{}", hex::encode(GENESIS))});
+        network
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         std::fs::write(
             &config_path,
             serde_json::to_vec(&serde_json::json!({
                 "socket": dir.join("s.sock"),
                 "callers": [{"name": caller.name, "uid": uid, "token_sha256": caller.token_sha256}],
-                "networks": [{"id": NETWORK, "environment": "test", "issuing": true,
-                              "contract_account": format!("0x{}", hex::encode(CONTRACT)),
-                              // What a mint's bytes must carry (audit must-fix 2).
-                              "genesis": format!("0x{}", hex::encode(GENESIS))}],
+                "networks": [network],
                 "keys": {"backend": "file", "path": keys_path},
                 "bindings": [{"key": "kreivo-mint", "network": NETWORK,
                               "purposes": ["mint", "refund-mint"],

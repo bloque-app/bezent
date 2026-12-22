@@ -640,3 +640,57 @@ async fn ac_i1_2_a_signature_of_another_key_pauses_the_bridge(
     ));
     assert_eq!(f.compromises().await, 1);
 }
+
+/// GHSA-4m53-4h57-cq3m, review Low 1 (Kreivo twin of the EVM endpoint's test): the signer refuses
+/// a mint past its network's weight ceiling (here `max_ref_time` below what the mint carries); an
+/// honest endpoint never builds one, so the refusal raises one delivery anomaly per intent however
+/// often the intent is retried, named `over-ceiling` by its dedupe key. It signs nothing, raises no
+/// compromise alert and pauses nothing.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ghsa_4m53_an_over_ceiling_refusal_raises_one_non_pausing_anomaly_per_intent(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let f = Fixture::with_network(pool, connect, serde_json::json!({"max_ref_time": 1})).await;
+    let mut intents = Vec::new();
+    for n in [21u8, 22] {
+        let order = f.order_mint([n; 32], TO, 1).await;
+        let prepared = f.submitter().prepare(order).await.unwrap();
+        intents.push(f.signing_intent("mint", [n; 32], &prepared, 1).await);
+    }
+    let anomalies = || f.count("SELECT count(*) FROM event_log WHERE kind = 'delivery-anomaly'");
+
+    for _ in 0..3 {
+        let Submitted::NotSigned(why) = f.submitter().sign_and_submit(intents[0]).await.unwrap()
+        else {
+            panic!("signed a mint past the weight ceiling");
+        };
+        assert!(
+            why.contains("over-ceiling") && why.contains("ref_time"),
+            "{why}"
+        );
+    }
+    assert_eq!(anomalies().await, 1);
+    let answer = f.submitter().sign_and_submit(intents[1]).await.unwrap();
+    assert!(matches!(answer, Submitted::NotSigned(_)), "{answer:?}");
+    assert_eq!(anomalies().await, 2);
+    // The structured record: the anomaly's dedupe key names the kind and the intent.
+    for intent in &intents {
+        let named = f
+            .count(&format!(
+                "SELECT count(*) FROM event_log WHERE kind = 'delivery-anomaly' \
+                 AND payload ->> 'dedupe' = '{NETWORK}:intent:{intent}:over-ceiling' \
+                 AND payload ->> 'network' = '{NETWORK}' AND payload ->> 'intent' = '{intent}'"
+            ))
+            .await;
+        assert_eq!(named, 1, "intent {intent}");
+    }
+    // Nothing signed, no compromise, no pause.
+    assert_eq!(f.signatures().await, 0);
+    assert_eq!(f.compromises().await, 0);
+    assert_eq!(
+        f.count("SELECT count(*) FROM event_log WHERE kind = 'pause-requested'")
+            .await,
+        0
+    );
+}

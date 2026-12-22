@@ -11,6 +11,7 @@
 //! | [`rpc`], [`pair`] | `T-009-01` | one provider; two, cross-checked (`DEC-12`) |
 //! | [`observe`] | `T-009-02`, `T-009-03`, `T-009-05` | the finalized-range follower, gaps; arrivals, conversions and payout legs at the vault |
 //! | [`submit`] | `T-009-04` | payout preparation, decode-and-compare, signing, persisted bytes, the nonce lane |
+//! | [`pass`] | GHSA-36gm-47hq-pfx7 | one pass of the loop: follow, pay out, prove, then the other tokens' stream under a budget |
 //! | [`proof`] | `T-009-06` | non-execution proofs, cross-checked; unknown for unidentified consumers |
 //! | [`reserve`] | issue #42 | the vault's balance of each admitted token and convertible at each recorded final head, from both providers (`REQ-BK-8`, `DEC-12`) |
 //! | [`evm`] | | the delivery call, EIP-1559 payloads, the vault's events |
@@ -24,6 +25,7 @@ pub mod health;
 pub mod network;
 pub mod observe;
 pub mod pair;
+pub mod pass;
 pub mod proof;
 pub mod reserve;
 pub mod rpc;

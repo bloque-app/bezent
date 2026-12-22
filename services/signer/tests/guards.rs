@@ -663,18 +663,18 @@ async fn s6_req_nx_4_a_delivery_labelled_cancel_is_refused(
         Refusal::NotACancel
     );
     // A transfer of nothing to another address, or to itself with calldata.
-    let elsewhere = cancel(evm_tx(137, nonce, 21_000, ROLES, &[])).await;
+    let elsewhere = cancel(evm_tx(80002, nonce, 21_000, ROLES, &[])).await;
     assert_eq!(refused(f.signer.sign(elsewhere).await), Refusal::NotACancel);
-    let with_data = cancel(evm_tx(137, nonce, 21_000, own, &[0x01])).await;
+    let with_data = cancel(evm_tx(80002, nonce, 21_000, own, &[0x01])).await;
     assert_eq!(refused(f.signer.sign(with_data).await), Refusal::NotACancel);
     // SF2 (second review): with more gas than a bare transfer.
-    let more_gas = cancel(evm_tx(137, nonce, 21_001, own, &[])).await;
+    let more_gas = cancel(evm_tx(80002, nonce, 21_001, own, &[])).await;
     assert_eq!(refused(f.signer.sign(more_gas).await), Refusal::NotACancel);
     assert_eq!(f.signatures().await, 1);
     // Another chain id, or another nonce than the cancelled payout's: not the core's order.
     for (what, bytes) in [
         ("another chain", evm_tx(0xa0, nonce, 21_000, own, &[])),
-        ("another nonce", evm_tx(137, nonce + 1, 21_000, own, &[])),
+        ("another nonce", evm_tx(80002, nonce + 1, 21_000, own, &[])),
     ] {
         let id = cancel(bytes).await;
         assert!(
@@ -687,7 +687,7 @@ async fn s6_req_nx_4_a_delivery_labelled_cancel_is_refused(
     }
     assert_eq!(f.signatures().await, 1);
     // The cancel the endpoint builds is signed, at the payout's nonce.
-    let real = cancel(evm_tx(137, nonce, 21_000, own, &[])).await;
+    let real = cancel(evm_tx(80002, nonce, 21_000, own, &[])).await;
     signed(f.signer.sign(real).await);
     assert_eq!(f.signatures().await, 2);
 }
@@ -718,8 +718,11 @@ async fn mf1_inv_9_a_key_signs_only_its_own_kind_of_network(
     });
     assert!(err.0.contains("INV-9"), "{err}");
     // An issuing network with a chain id.
-    let err = refused_config(&|j| j["networks"][0]["chain_id"] = 1.into());
-    assert!(err.0.contains("chain_id"), "{err}");
+    // (a test-named one is refused as early as the parse, by the pin: REQ-KY-6)
+    let mut json = config_json(&f.dir, my_uid(), TOKEN);
+    json["networks"][0]["chain_id"] = 1.into();
+    let err = Config::parse(json.to_string().as_bytes()).unwrap_err();
+    assert!(err.0.contains("declares no chain id"), "{err}");
     // A cancel with no fee cap for its network.
     let err = refused_config(&|j| {
         j["networks"][1]
@@ -782,7 +785,7 @@ async fn mf_a_inv_9_the_signer_refuses_bytes_that_are_not_its_prepared_transacti
             "mint",
             Some(b"\x0a"),
             1,
-            &evm_payload(137),
+            &evm_payload(80002),
             "10",
         )
         .await;
@@ -853,7 +856,7 @@ async fn mf_a_inv_9_the_signer_refuses_bytes_that_are_not_its_prepared_transacti
             "A's bytes, another amount",
         ),
         (
-            payload(&evm_payload(137), "10", Some(prepared_polygon)),
+            payload(&evm_payload(80002), "10", Some(prepared_polygon)),
             "a Kreivo intent naming a Polygon preparation",
         ),
     ];
@@ -903,7 +906,7 @@ async fn sf_b_req_ky_4_an_evm_key_signs_for_one_network_and_its_chain_id_only(
             .as_array_mut()
             .unwrap()
             .push(serde_json::json!(
-                {"id": "base-test", "environment": "test", "chain_id": 8453}
+                {"id": "base-test", "environment": "test", "chain_id": 84532}
             ));
         j["bindings"]
             .as_array_mut()
@@ -948,7 +951,7 @@ async fn sf_b_req_ky_4_an_evm_key_signs_for_one_network_and_its_chain_id_only(
             "payout",
             Some(b"\x0b"),
             1,
-            &evm_payload(8453),
+            &evm_payload(84532),
             "10",
             None,
         )
@@ -1074,9 +1077,12 @@ async fn must_fix_2_the_signer_signs_only_bytes_that_answer_the_cores_order(
     };
     let mut forged = Vec::new();
     for (what, make) in [
-        ("an attacker's address", ([0x44; 20], [0x66; 20], 10, 137)),
-        ("10^9 for 10", ([0x44; 20], BENEFICIARY, 1_000_000_000, 137)),
-        ("another token", ([0x45; 20], BENEFICIARY, 10, 137)),
+        ("an attacker's address", ([0x44; 20], [0x66; 20], 10, 80002)),
+        (
+            "10^9 for 10",
+            ([0x44; 20], BENEFICIARY, 1_000_000_000, 80002),
+        ),
+        ("another token", ([0x45; 20], BENEFICIARY, 10, 80002)),
         ("another chain id", ([0x44; 20], BENEFICIARY, 10, 8453)),
     ] {
         let reference = reference32(None);
@@ -1091,7 +1097,7 @@ async fn must_fix_2_the_signer_signs_only_bytes_that_answer_the_cores_order(
     forged.push((
         "another reference",
         forged_payout(
-            evm([0x44; 20], BENEFICIARY, 10, reference32(None), 137),
+            evm([0x44; 20], BENEFICIARY, 10, reference32(None), 80002),
             reference,
         )
         .await,
@@ -1327,7 +1333,7 @@ async fn inv_14_the_signer_signs_a_transfer_only_with_its_reference_and_nothing_
     };
     let tx = |to: [u8; 20], value: u128, data: Vec<u8>| -> Vec<u8> {
         delivery::evm_signing_payload(&EvmTx {
-            chain_id: 137,
+            chain_id: 80002,
             nonce: next_nonce(),
             priority_fee: 1,
             max_fee: 2,

@@ -12,5 +12,8 @@ publish.workspace = true
 [lib]
 name = "bezent_health"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process", "fs"] }
+
 [lints]
 workspace = true

@@ -283,11 +283,18 @@ async fn req_ky_6_kms_and_vault_must_share_an_environment() {
 }
 
 fn network(id: &str, environment: Environment) -> Network {
-    serde_json::from_value(serde_json::json!({
+    let mut json = serde_json::json!({
         "id": id,
         "environment": match environment { Environment::Test => "test", Environment::Production => "production" },
-    }))
-    .unwrap()
+    });
+    // A test network declares the chain id its name is pinned to (issue #166).
+    if let Some((_, chain)) = bezent_store::environment::EVM_TEST_CHAIN_IDS
+        .iter()
+        .find(|(n, _)| *n == id)
+    {
+        json["chain_id"] = (*chain).into();
+    }
+    serde_json::from_value(json).unwrap()
 }
 
 #[test]

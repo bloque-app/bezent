@@ -83,11 +83,11 @@ pub fn reference32(reference: Option<&[u8]>) -> [u8; 32] {
 }
 
 /// The EVM payout of `amount` of the fixture's token to [`BENEFICIARY`] under `reference`, at
-/// `nonce`, on chain 137, through the fixture's vault.
+/// `nonce`, on chain 80002, through the fixture's vault.
 pub fn evm_payout(amount: u128, reference: [u8; 32], nonce: u64) -> Vec<u8> {
     use bezent_signer::delivery::{self, EvmPayout, EvmTx};
     delivery::evm_signing_payload(&EvmTx {
-        chain_id: 137,
+        chain_id: 80002,
         nonce,
         priority_fee: 1,
         max_fee: 2,
@@ -180,7 +180,7 @@ pub fn delivery(
         ),
         _ => {
             let payload = if network == "polygon-test" {
-                evm_payload(137)
+                evm_payload(80002)
             } else {
                 vec![1, 2, 3, 4, 5]
             };
@@ -251,7 +251,7 @@ pub fn config_json(dir: &Path, uid: u32, token: &str) -> serde_json::Value {
         "networks": [
             {"id": "kreivo-test", "environment": "test", "issuing": true, "contract_account": CONTRACT,
              "genesis": format!("0x{}", hex::encode(GENESIS))},
-            {"id": "polygon-test", "environment": "test", "chain_id": 137,
+            {"id": "polygon-test", "environment": "test", "chain_id": 80002,
              "cancel_max_fee_per_gas": "1000",
              "delivery": {"roles": format!("0x{}", hex::encode(ROLES)),
                           "multisend": format!("0x{}", hex::encode(MULTISEND)),
@@ -271,14 +271,15 @@ pub fn config_json(dir: &Path, uid: u32, token: &str) -> serde_json::Value {
     })
 }
 
-/// An EIP-1559 signing payload on chain `chain_id` (at most 2 bytes of it): `0x02 ‖
+/// An EIP-1559 signing payload on chain `chain_id`: `0x02 ‖
 /// rlp([chain_id, 0, 1, 1, 21000, 0x11…11, 0, "", []])`.
-pub fn evm_payload(chain_id: u16) -> Vec<u8> {
-    let chain = match chain_id {
-        0 => vec![0x80],
-        1..=0x7f => vec![u8::try_from(chain_id).unwrap()],
-        0x80..=0xff => vec![0x81, u8::try_from(chain_id).unwrap()],
-        _ => [vec![0x82], chain_id.to_be_bytes().to_vec()].concat(),
+pub fn evm_payload(chain_id: u64) -> Vec<u8> {
+    let be = chain_id.to_be_bytes();
+    let minimal = &be[be.iter().position(|b| *b != 0).unwrap_or(be.len())..];
+    let chain = match minimal {
+        [] => vec![0x80],
+        [b] if *b < 0x80 => vec![*b],
+        m => [vec![0x80 + u8::try_from(m.len()).unwrap()], m.to_vec()].concat(),
     };
     let body = [
         chain,

@@ -36,7 +36,8 @@ are configuration plus their fork tests (`M-2`).
    final head with another hash at the same height stops everything. `AC-A2.1` and `AC-A2.3` hold because nothing
    pre-final is recorded; `REQ-OB-4`'s re-checks do not arise.
 3. **Gaps** (`REQ-OB-3`, `AC-D2.3`): a range that fails (a provider error, the providers disagreeing on its logs or
-   hashes, a removed log) is a gap in `observation_ranges`, recorded once, and read again next step.
+   hashes, a removed log) is read again in halves down to one block; a block that cannot be read alone is a gap in
+   `observation_ranges`, recorded once, and read again next step (N3, GHSA-36gm-47hq-pfx7).
 4. **What is an observation** (the table in `src/observe.rs`): `Arrival`, `Conversion`/`ConversionInput`,
    `ConvertibleArrival`, `OtherArrival`, `Payout`, `Outflow`, `ZeroTransfer`, `SelfTransfer`, `UnpairedReference`,
    `UndecodedTransfer`. A `Transfer` that does not decode as ERC-20, or an amount above `u128`, is **recorded, never a
@@ -54,7 +55,11 @@ are configuration plus their fork tests (`M-2`).
    `message = signing_payload = 0x02 ‖ rlp(fields)`; the signer signs its Keccak-256 (`secp256k1-evm`). There is never
    a `nonce-unconsumed` proof here.
 9. **Preparation**: gas is the higher of the two estimates times the margin, bounded by `max_gas`; fees are twice the
-   higher base fee plus the higher priority fee, capped by `max_fee_per_gas`; the lane must hold the fee. A failure is
+   higher base fee plus the **lower** priority fee, clamped down to `priority_fee_base_multiple` times the base fee
+   and up to `min_priority_fee_per_gas` (since GHSA-36gm-47hq-pfx7; Polygon PoS declares 25 gwei, 4 and a tolerance
+   of 100 gwei, since honest providers often differ by more than 25 gwei under load; two answers further apart than `priority_fee_tolerance` once clamped are unknown, prepare nothing and
+   are recorded in `evm_read_anomalies`), capped by `max_fee_per_gas`; a cancel adds an eighth to the clamped tip. The
+   three keys are required on any chain id that is not a test network's. The lane must hold the fee. A failure is
    a failed dry run with the network's words (`fee: …`, `InsufficientBalance … fee`, `Roles: ConditionViolation(…)`).
    One preparation per order; a retry is the core's (a new order).
 10. **Decode-and-compare** (`Submitter::check`): chain id, nonce, value, access list, target, calldata, gas limit and
@@ -166,6 +171,105 @@ Fixed in the PR: M1, S1, S2, S4, S5, S6 (each has a test named after its id). No
   the payload's chain id with its network's.
 - Not done here: the reviewer's suggested start-up login check for the core and both endpoints (no superuser, no
   table owner), and N4 and the zero-value `paid` note on observation kinds.
+
+## GHSA-36gm-47hq-pfx7: observation a stranger could stall (2026-12-04)
+
+The `Transfer` queries asked every contract for transfers to and from the vault, and a failed range was retried at the
+same size for good. One transaction of junk `Transfer(x, vault, 1)` logs past a provider's result cap stopped the
+watermark, every arrival and every payout proof. Fixed:
+
+- The watermark's queries name their contracts: the admitted origin tokens and convertibles (`Watch::watched_tokens`),
+  the directing contracts, the admitted tokens' `Upgraded`. The emitter is anyone's to call, so the watermark takes its
+  `Reference`s only from the receipts of transactions in which the vault sent a watched token (`Rpc::receipt_logs`).
+- **Other tokens** are still recorded (`OtherArrival`, which a refund may name, `REQ-IN-6`; `UndecodedTransfer`; bare
+  `UnpairedReference`s): by a stream of their own, up to the watermark, in `other_token_ranges` (migration 0152). A
+  block it cannot read alone is a gap there, passed, and retried hourly; it never holds the watermark or a proof. A
+  zero `Transfer` of an other token is not recorded; a `Transfer` from the vault of an other token is not read.
+- A failing range is halved down to one block before it is a gap (N3).
+- **N4**: a watched token's zero `Transfer` into the vault is a `ZeroTransfer`, no recipient, never an `Arrival`. A
+  zero payment to a pool no longer makes the pool's transfer to the vault a `Conversion`.
+- The priority fee is the lower of the two providers' (decision 9).
+
+**Fix round** (review r2-evm-review of the private fix, 2026-12-04):
+
+- The migration is **0152** (bezent#162 holds 0151).
+- **Priority fee**: the lower of the two, clamped up to the network's declared floor and down to a declared multiple
+  of the base fee (decision 9). A provider answering 0 can no longer make payouts and their cancels pay a tip that
+  never lands; one answering a fortune cannot raise the fee past the multiple. Answers further apart than the
+  declared tolerance are unknown, and every such pass is a `priority-fee-disagreement` row in `evm_read_anomalies`,
+  counted by `ops_observables()` as `evm_read_anomalies_last_hour`, so a lane held by a provider is seen.
+- **The other tokens' stream runs last**: a pass follows, prepares, signs, resends and proves, then gives the stream
+  at most `other_budget_ms` (20 s). Nothing it reads can delay a payout or a proof.
+- **Gaps of the stream** are filled by a read of exactly their blocks (an equality on an index), carry their tries
+  (one `gap` row per try, `other_token_gaps.tries`), are retried at most one a pass, and are given up after
+  `other_gap_max_tries` (24, a day): an `abandoned` row and an `other-token-gap-abandoned` read anomaly. The
+  stream's open gaps are `other_token_open_gaps` in `ops_observables()`.
+- **Halving** was for a provider's size limit and for the two providers disagreeing only (superseded by fix round
+  2, H1, below).
+- **Receipts** are compared on the logs read from them only (the emitter's references, the vault's transfers out).
+- **S1 for a removed token**: the vault's `Transfer`s out are read for every token ever admitted on the network
+  (`admitted_token_history`, kept by a trigger on `admitted_tokens`), so a payout's proof stays unknown when the
+  vault moved a token no longer admitted beside its reference.
+- **Catch-up**: 0152 seeds `other_token_ranges` with one read range per EVM origin network up to its watermark (the
+  endpoint before it read every token's transfers that far), and indexes `observations (network, block_number)`.
+
+**Fix round 2** (review r7-evm-final-review, 2026-12-05):
+
+- **H1, halving on any failure**: the walk halves a range that fails for any reason but a failed connection (DNS,
+  TCP, TLS: `rpc::CONNECTION_FAILED`) or a rate limit (HTTP 429), since a public provider answers a range too heavy
+  for it with a timeout, a 5xx or a cap in words of its own (the round before halved only on recognised cap words; a
+  flood of zero-value transfers of the admitted token into the vault could then hold the watermark for good). Each
+  halving ends the step (`Step::Narrowed`), which beats the health check, and the next step goes on at the halved
+  size (`observe::Memory`, kept from pass to pass in the process), so a range is read or is one block within
+  `halvings(max_range)` failed reads (7 at 100 blocks), never 7 timeouts in one step past the health allowance. A
+  one-block range that still fails is a gap, as before.
+- **M1, the other stream's budget never cuts a read unrecorded**: `other_budget_ms` is the time after which the stream
+  starts no read; a read in flight ends, or is cut at `OTHER_READ_LIMIT` (65 s: two request timeouts and a margin) and
+  recorded as a failed try of its range. A range the stream cannot narrow in its budget is recorded as a gap and
+  passed, so the stream never stops on one range. `other_budget_ms` is at most 50 000 (budget and one read stay
+  within the 120 s health allowance); a pass at the final point beats the health check before the stream.
+  `ops_observables()` has `other_token_lag_blocks` (the watermark less the stream's frontier), with an alarm in
+  `deploy/runbooks/alerts.md`.
+- **L1**: Polygon's suggested `priority_fee_tolerance` is 100 gwei (fixtures and examples).
+- **L2**: a gap of more than one block that fails again for a reason a smaller range may not have is split: a `split`
+  row of its blocks ends it, and each half is a gap of its own (its first try), so a junk block hides only itself.
+- **L3**: the search for a gap to retry walks the distinct gaps through the `gap` rows' index, at most 256 per pass,
+  going on where the last search stopped; it never scans or groups every `gap` row.
+
+**Fix round 3** (review r10-evm-final2, 2026-12-05):
+
+- **A, the other stream only after a beat**: the other tokens' stream runs only in a pass whose walk reached the
+  final point, right after that pass's beat. A pass whose pair failed (a gap, no final point) does not run it: its
+  reads would go through the same failing pair, and with no beat before them one hanging provider could push the
+  health check past its allowance over two failing passes. The next pass that reaches the final point reads what the
+  stream owes. So budget and one read (at most 50 s + 65 s) always follow a beat and fit the 120 s allowance.
+- **B, grow back after a streak**: the walk doubles its range size only after `GROW_AFTER` (4) ranges read in a row
+  at the current size; any failure starts the count again. Under a flood that fails every range wider than `n`
+  blocks, the walk settles at or under `n` and pays one failed read per four good ones, not one per good read (at a
+  30 s timeout and `n` = 16: about 1.3 blocks/s instead of 0.4, against Polygon's 0.5).
+- **C, refusals by kind**: a failed connection or a rate limit is told by the transport's own types (reqwest's
+  failure to connect, the HTTP status 429: `rpc::Fault` on `RpcError` and `pair::Read::Unavailable`), never by the
+  error's text, which carries a JSON-RPC error's message verbatim; a provider whose message says "HTTP 429" is halved
+  like any other failure. A range refused `REFUSALS_BEFORE_HALVING` (3) times in a row from the same block is still a
+  gap (no beat, the next pass reads through another pair), and the next try reads it at half the size, so no kind of
+  failure holds the walk at one size for good.
+
+Left: a gap retry of the other tokens' stream is not budgeted and runs before its forward reads, so many due gaps
+whose retries time out can starve the forward reads (review r10 D; visible in `other_token_lag_blocks`); a follow-up.
+The other stream does not yet halve a range refused again and again (it records the gap and retries it later).
+A watched token's own logs still have to fit a provider's cap one block at a time. Gas bounds them, but not to "a
+few thousand" (the estimate of an earlier round, which was too low): a contract looping the admitted token's
+`transfer(vault, 0)` with every slot warm pays about 3 000 to 4 500 gas a call (the `LOG3` at 1 756, about six warm
+reads, the call overhead), so one 45 M-gas block (the limit is assumed, not checked) holds some 10 000 to 15 000
+`Transfer(*, vault)` logs, against the 10 000-result `eth_getLogs` caps common among providers (the real caps of the
+production providers are not verified: confirming them on a fork or testnet, never against a live provider, is a
+recorded follow-up of review rw-36gm F2). If every pair holds a provider whose cap is below that count, such a block
+stays a one-block gap on every pass: the watermark and the proofs wait (fail closed, nothing admitted is skipped), the
+health check fails and the endpoint restarts in a loop until an operator adds a provider with a higher cap or none
+(`deploy/runbooks/alerts.md`, "A one-block gap that never reads"). A fallback that reads a one-block range's
+receipts, and filters locally, would remove the dependence on the cap; it is not built. A stream of junk an attacker
+pays for, if the providers answer it, is still recorded; the deployment's configuration must declare the three priority fee keys before this build starts on a
+production network.
 
 ## M-2: Base and BNB Chain (implementer, 2026-11-03, issue #30)
 

@@ -1028,6 +1028,12 @@ impl<C: Chain> Submitter<'_, C> {
                 }
                 (scheme, decode(&public_key), decode(&signature))
             }
+            Ok(bezent_signer::link::Response::Refused { reason, .. }) => {
+                self.over_ceiling_anomaly(intent_id, &reason).await?;
+                return Ok(Submitted::NotSigned(format!(
+                    "the signer refused: {reason}"
+                )));
+            }
             Ok(other) => return Ok(Submitted::NotSigned(format!("{other:?}"))),
             Err(e) => return Ok(Submitted::NotSigned(e.to_string())),
         };
@@ -1266,6 +1272,18 @@ impl<C: Chain> Submitter<'_, C> {
             return mismatch("takes a nonce another live signed transaction of the lane holds");
         }
         Ok(PayloadCheck::Matches)
+    }
+
+    /// The signer refused intent `intent_id` as over its network's fee ceilings
+    /// (GHSA-4m53-4h57-cq3m): an honest endpoint never builds such bytes, so it is config drift
+    /// or a compromised builder, and on-call must see it before the deadline. A delivery anomaly,
+    /// once per intent however often the intent is retried, holds the delivery for review and
+    /// pauses nothing.
+    async fn over_ceiling_anomaly(&self, intent_id: i64, reason: &str) -> Result<(), sqlx::Error> {
+        if !reason.contains(bezent_signer::signer::OVER_CEILING_MARK) {
+            return Ok(());
+        }
+        self.anomaly(intent_id, "over-ceiling", reason).await
     }
 
     /// Records, once, that what signing intent `intent_id` names does not answer its order

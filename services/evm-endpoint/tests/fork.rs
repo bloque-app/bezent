@@ -28,7 +28,7 @@ use alloy::sol_types::SolCall;
 use bezent_evm_endpoint::broadcast::Broadcast;
 use bezent_evm_endpoint::evm::{self, Contracts};
 use bezent_evm_endpoint::network::{self, Declarations, Identity, Token};
-use bezent_evm_endpoint::observe::{Follower, Step, Watch};
+use bezent_evm_endpoint::observe::{Follower, Memory, Step, Watch};
 use bezent_evm_endpoint::pair::Pair;
 use bezent_evm_endpoint::proof::{Outcome, Prover};
 use bezent_evm_endpoint::rpc::{Http, Rpc};
@@ -165,6 +165,12 @@ fn deploy_directed(anvil: &Anvil, vault: Address) -> Address {
             "--private-key",
             DEPLOYER_KEY,
             "--broadcast",
+            // Legacy pricing: forge then asks the fork for its gas price, which anvil answers itself.
+            // An EIP-1559 estimate asks for fee history with reward percentiles, which anvil forwards
+            // upstream for the pinned block, and the public BNB Chain fallback has refused that for
+            // historical blocks since mid-December 2026 ("invalid block range"). What these tests
+            // check does not depend on the deployment's transaction type.
+            "--legacy",
             "--json",
             "--constructor-args",
             &anvil.net.token().to_string(),
@@ -659,6 +665,12 @@ fn deploy(anvil: &Anvil, lane: Address) -> Vault {
             "--rpc-url",
             &anvil.url("127.0.0.1"),
             "--broadcast",
+            // Legacy pricing: forge then asks the fork for its gas price, which anvil answers itself.
+            // An EIP-1559 estimate asks for fee history with reward percentiles, which anvil forwards
+            // upstream for the pinned block, and the public BNB Chain fallback has refused that for
+            // historical blocks since mid-December 2026 ("invalid block range"). What these tests
+            // check does not depend on the deployment's transaction type.
+            "--legacy",
             "--private-key",
             DEPLOYER_KEY,
             "--json",
@@ -742,6 +754,7 @@ struct World {
     convertibles: Vec<(Address, Address)>,
     /// The declared directing contracts (F-018); none unless a test deploys one.
     directing: Vec<(Address, u64)>,
+    memory: Memory,
 }
 
 impl World {
@@ -825,6 +838,7 @@ impl World {
                 Vec::new()
             },
             directing: Vec::new(),
+            memory: Memory::default(),
         }
     }
 
@@ -853,6 +867,7 @@ impl World {
             start_block: self.net.block + 1,
             max_range: 500,
             max_ranges_per_step: 1_000,
+            memory: &self.memory,
         }
     }
 
@@ -872,6 +887,11 @@ impl World {
                 max_gas: 500_000,
                 max_fee: 3_000_000_000_000,
                 margin_percent: 130,
+                fees: bezent_evm_endpoint::pair::FeePolicy {
+                    min_priority_fee: 25_000_000_000,
+                    base_multiple: 4,
+                    tolerance: 25_000_000_000,
+                },
             },
         }
     }
@@ -889,7 +909,7 @@ impl World {
     async fn follow(&self) -> Step {
         loop {
             match self.follower().step().await.unwrap() {
-                Step::Read { .. } => continue,
+                Step::Read { .. } | Step::Narrowed { .. } => continue,
                 other => return other,
             }
         }

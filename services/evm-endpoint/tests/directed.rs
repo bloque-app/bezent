@@ -113,7 +113,7 @@ async fn rows(f: &Fixture) -> Vec<Row> {
 async fn caught_up(f: &Fixture) -> Step {
     loop {
         match f.follower().step().await.unwrap() {
-            Step::Read { .. } => continue,
+            Step::Read { .. } | Step::Narrowed { .. } => continue,
             other => return other,
         }
     }
@@ -458,7 +458,8 @@ async fn ac_a6_6_a_directed_log_with_no_valid_pair_is_unpaired_and_never_an_arri
         (9, "UnpairedDirection"),
         (10, "ConvertibleArrival"),
         (11, "UnpairedDirection"),
-        (12, "Arrival"),
+        // A transfer of nothing is never an arrival (GHSA-36gm-47hq-pfx7, F-009 NOTES N4).
+        (12, "ZeroTransfer"),
         (13, "UnpairedDirection"),
         (14, "DirectedArrival"),
         (16, "UnpairedDirection"),

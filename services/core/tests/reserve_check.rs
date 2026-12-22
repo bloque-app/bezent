@@ -452,6 +452,31 @@ async fn req_bk_10_surplus_below_its_alert_level_alerts_before_the_floor_is_reac
     assert!(e.alerts.is_empty(), "{:?}", e.alerts);
 }
 
+/// Migration 0151 (review S6, `d-busdc-surplus-levels-2`): an alert level equal to the floor (bUSDC:
+/// 0 and 0) alerts below the floor only. Surplus equal to both, here zero, fires nothing.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn req_bk_10_an_alert_level_equal_to_the_floor_does_not_fire_at_the_floor(
+    options: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let w = World::new(options, connect).await;
+    // The store accepts 0 and 0 (0030 refused it).
+    exec(
+        &w.admin,
+        &format!("UPDATE assets SET surplus_floor = 0, surplus_alert = 0 WHERE asset = '{ASSET}'"),
+    )
+    .await;
+    read_all(&w.admin, 100).await;
+    let (check, readings, pager) = checker(&w);
+    sync_chain(&w.admin, &readings).await;
+    let clock = ManualClock::at(t0());
+    let e = check.tick(&clock).await.unwrap().remove(0);
+    assert_eq!(e.outcome, Outcome::Holds, "{e:?}");
+    assert_eq!(e.book.surplus, 0);
+    assert!(e.alerts.is_empty(), "{:?}", e.alerts);
+    assert!(pager.kinds().is_empty(), "{:?}", pager.kinds());
+}
+
 /// An asset on an attested backend (`REQ-BE-2`): its reserve is a party's report.
 async fn attested_asset(w: &World, floor: u128, surplus: u128) {
     let alert = floor + 1;

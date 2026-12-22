@@ -9,7 +9,9 @@
 //! provider that fails is [`Read::Unavailable`], unknown too.
 //!
 //! Only reads that prepare a transaction (fees, the latest nonce, the dry run) are not decisions;
-//! those use both providers where both answer, as each method says. The pair never sends: signed
+//! those use both providers where both answer, as each method says. The priority fee is the lower
+//! of the two, clamped to the network's declared bounds, and unknown when the two differ beyond the
+//! declared tolerance ([`Pair::priority_fee`], [`FeePolicy`]). The pair never sends: signed
 //! transactions go to public nodes only ([`crate::broadcast`], amendment 0023).
 //!
 //! The endpoint holds a [`Pool`] of at least two providers from at least two operators. A pass of
@@ -22,13 +24,47 @@ use std::time::Duration;
 
 use alloy::primitives::{Address, B256, Bytes, U256};
 
-use crate::rpc::{At, Call, CallError, Header, Log, LogQuery, Receipt, Rpc, RpcError, Tx};
+use crate::rpc::{At, Call, CallError, Fault, Header, Log, LogQuery, Receipt, Rpc, RpcError, Tx};
+
+/// The multiple of the base fee a priority fee is clamped down to when a network declares none
+/// (only a test network may leave it out; `GHSA-36gm-47hq-pfx7`).
+pub const DEFAULT_PRIORITY_FEE_BASE_MULTIPLE: u128 = 4;
+
+/// What a network declares about priority fees (GHSA-36gm-47hq-pfx7, review finding 2). The chosen
+/// tip is the lower of the two providers' answers, clamped **down** to `base_multiple` times the
+/// base fee and then **up** to `min_priority_fee` (a tip below the network's floor never lands:
+/// 25 gwei on Polygon PoS). Answers that differ, once clamped, by more than `tolerance` wei are
+/// unknown ([`Read::Disagree`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeePolicy {
+    /// The least tip, in wei per gas, a transaction of this network carries.
+    pub min_priority_fee: u128,
+    /// The most tip, as a multiple of the base fee (when that is above `min_priority_fee`).
+    pub base_multiple: u128,
+    /// How far apart, in wei per gas, the two clamped answers may be.
+    pub tolerance: u128,
+}
+
+impl FeePolicy {
+    /// `tip` clamped down to `base_multiple × base`, then up to `min_priority_fee`: the floor
+    /// wins when the two cross. A base fee of zero (a network that burns none) bounds nothing: the
+    /// floor, the lower of the two answers and the declared cap on `maxFeePerGas` still do.
+    pub fn clamp(&self, tip: u128, base: u128) -> u128 {
+        let ceiling = if base == 0 {
+            u128::MAX
+        } else {
+            base.saturating_mul(self.base_multiple)
+        };
+        tip.min(ceiling).max(self.min_priority_fee)
+    }
+}
 
 /// Why a cross-checked read has no answer. Either way it is unknown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Read {
-    /// A provider failed: its own words.
-    Unavailable(String),
+    /// A provider failed: its own words, and the kind of failure the transport saw
+    /// ([`Fault`], never read from the words).
+    Unavailable(String, Fault),
     /// The providers answered differently (`DEC-12`).
     Disagree(String),
 }
@@ -36,15 +72,22 @@ pub enum Read {
 impl fmt::Display for Read {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable(e) => write!(f, "unavailable: {e}"),
+            Self::Unavailable(e, _) => write!(f, "unavailable: {e}"),
             Self::Disagree(e) => write!(f, "DEC-12: the providers disagree: {e}"),
         }
     }
 }
 
+impl Read {
+    /// A failure of no particular kind ([`Fault::Other`]): `text` says what it is.
+    pub fn unavailable(text: impl Into<String>) -> Self {
+        Self::Unavailable(text.into(), Fault::Other)
+    }
+}
+
 impl From<RpcError> for Read {
     fn from(e: RpcError) -> Self {
-        Self::Unavailable(e.0)
+        Self::Unavailable(e.0, e.1)
     }
 }
 
@@ -206,11 +249,11 @@ impl<R: Rpc> Pair<R> {
             self.b.header(At::Finalized).await?,
         );
         let (Some(fa), Some(fb)) = (fa, fb) else {
-            return Err(Read::Unavailable("no finalized block".into()));
+            return Err(Read::unavailable("no finalized block"));
         };
         let n = fa.number.min(fb.number);
         self.header(n).await?.ok_or_else(|| {
-            Read::Unavailable(format!("block {n}, below both finalized heads, is missing"))
+            Read::unavailable(format!("block {n}, below both finalized heads, is missing"))
         })
     }
 
@@ -298,9 +341,9 @@ impl<R: Rpc> Pair<R> {
             out.push(match p.call(call, At::Number(number)).await {
                 Ok(b) => b,
                 Err(CallError::Reverted { message, .. }) => {
-                    return Err(Read::Unavailable(format!("{}: {message}", p.name())));
+                    return Err(Read::unavailable(format!("{}: {message}", p.name())));
                 }
-                Err(CallError::Rpc(e)) => return Err(Read::Unavailable(e.0)),
+                Err(CallError::Rpc(e)) => return Err(e.into()),
             });
         }
         let b = out.pop().unwrap_or_default();
@@ -322,6 +365,27 @@ impl<R: Rpc> Pair<R> {
         self.same(&format!("the receipt of {hash}"), a, b)
     }
 
+    /// One transaction's logs that `keep` keeps, from its receipt, the same from both. Only the
+    /// kept logs are compared (review finding 6): a provider that differs on a log the caller does
+    /// not read (a network's own fee log, another indexer's view of it) does not make the read
+    /// unknown. `None` when either has no receipt.
+    pub async fn receipt_logs_where(
+        &self,
+        hash: B256,
+        keep: impl Fn(&Log) -> bool,
+    ) -> Result<Option<Vec<Log>>, Read> {
+        let filter = |logs: Option<Vec<Log>>| {
+            logs.map(|mut l| {
+                l.retain(&keep);
+                l.sort();
+                l
+            })
+        };
+        let a = filter(self.a.receipt_logs(hash).await?);
+        let b = filter(self.b.receipt_logs(hash).await?);
+        self.same(&format!("the logs of {hash}"), a, b)
+    }
+
     /// The dry run (PLAN `DEC-3`): `eth_call` at the latest block of each provider. It passes
     /// only if it passes on both; each answer is returned with the block it was made at.
     pub async fn dry_run(&self, call: &Call) -> Result<DryRun, Read> {
@@ -329,7 +393,7 @@ impl<R: Rpc> Pair<R> {
         let mut violations = Vec::with_capacity(2);
         for p in [&self.a, &self.b] {
             let Some(at) = p.header(At::Latest).await? else {
-                return Err(Read::Unavailable(format!("{}: no latest block", p.name())));
+                return Err(Read::unavailable(format!("{}: no latest block", p.name())));
             };
             let result = match p.call(call, At::Number(at.number)).await {
                 Ok(out) => {
@@ -340,7 +404,7 @@ impl<R: Rpc> Pair<R> {
                     violations.push(crate::evm::condition_violation(data.as_ref()));
                     Err(crate::evm::revert_reason(&message, data.as_ref()))
                 }
-                Err(CallError::Rpc(e)) => return Err(Read::Unavailable(e.0)),
+                Err(CallError::Rpc(e)) => return Err(e.into()),
             };
             runs.push((p.name().to_owned(), at, result));
         }
@@ -356,19 +420,35 @@ impl<R: Rpc> Pair<R> {
                 Err(CallError::Reverted { message, data }) => {
                     return Ok(Err(crate::evm::revert_reason(&message, data.as_ref())));
                 }
-                Err(CallError::Rpc(e)) => return Err(Read::Unavailable(e.0)),
+                Err(CallError::Rpc(e)) => return Err(e.into()),
             }
         }
         Ok(Ok(best))
     }
 
-    /// The priority fee: the higher of the two.
-    pub async fn priority_fee(&self) -> Result<u128, Read> {
-        Ok(self
-            .a
-            .priority_fee()
-            .await?
-            .max(self.b.priority_fee().await?))
+    /// The priority fee: the **lower** of the two answers, so one provider cannot raise what every
+    /// payout pays up to the declared cap, clamped by the network's [`FeePolicy`], so one provider
+    /// cannot lower it to a tip that never lands either (GHSA-36gm-47hq-pfx7). Answers that differ,
+    /// once clamped, by more than the declared tolerance are unknown ([`Read::Disagree`]): nothing
+    /// is prepared on them, the caller records the disagreement, and a later pass reads again
+    /// (usually through another pair).
+    pub async fn priority_fee(&self, base: u128, policy: &FeePolicy) -> Result<u128, Read> {
+        let a = self.a.priority_fee().await?;
+        let b = self.b.priority_fee().await?;
+        let (ca, cb) = (policy.clamp(a, base), policy.clamp(b, base));
+        if ca.abs_diff(cb) > policy.tolerance {
+            return Err(Read::Disagree(format!(
+                "the priority fee: {} answers {a}, {} answers {b} wei per gas ({ca} and {cb} \
+                 clamped to {} and {} times the base fee of {base}), more than the tolerance of \
+                 {} apart",
+                self.a.name(),
+                self.b.name(),
+                policy.min_priority_fee,
+                policy.base_multiple,
+                policy.tolerance,
+            )));
+        }
+        Ok(ca.min(cb))
     }
 }
 
@@ -480,7 +560,7 @@ mod tests {
         let (k, pair) = pool.take();
         let first = pair.final_point().await;
         assert_eq!(k, 0);
-        assert!(matches!(first, Err(Read::Unavailable(_))), "{first:?}");
+        assert!(matches!(first, Err(Read::Unavailable(..))), "{first:?}");
         let (k, pair) = pool.take();
         assert_eq!(k, 1);
         assert_eq!(pair.final_point().await.unwrap().number, 9);

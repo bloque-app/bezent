@@ -593,3 +593,29 @@ async fn req_ic_2_req_gv_2_a0028_the_core_holds_only_while_blind_and_lifts_only_
         "REQ-BK-1:pause,operator:pause"
     );
 }
+
+/// Migration 0151 (review S6, `d-busdc-surplus-levels-2`): an asset's alert level may equal its
+/// floor (bUSDC declares 0 and 0), never sit below it, and a NULL level still passes as in 0030.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn req_bk_10_the_alert_level_may_equal_the_floor_never_sit_below_it(pool: PgPool) {
+    let insert = |asset: &str, floor: &str, alert: &str| {
+        format!(
+            "INSERT INTO assets (asset, precision, assurance_class, surplus_floor, surplus_alert) \
+             VALUES ('{asset}', 6, 'public', {floor}, {alert})"
+        )
+    };
+    exec(&pool, &insert("eq-zero", "0", "0")).await;
+    exec(&pool, &insert("eq-hundred", "100", "100")).await;
+    exec(&pool, &insert("above", "100", "101")).await;
+    exec(&pool, &insert("null-alert", "100", "NULL")).await;
+    exec(&pool, &insert("null-floor", "NULL", "5")).await;
+    exec(&pool, &insert("both-null", "NULL", "NULL")).await;
+    assert_sqlstate(&pool, &insert("below", "100", "99"), CHECK).await;
+    // An update is held to it too.
+    assert_sqlstate(
+        &pool,
+        "UPDATE assets SET surplus_alert = 99 WHERE asset = 'eq-hundred'",
+        CHECK,
+    )
+    .await;
+}

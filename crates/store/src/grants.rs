@@ -319,7 +319,8 @@ pub const MATRIX: &[(&str, &str, &[&str])] = &[
     // order's asset is paid in, and which signing intent a signed transaction is of (a cancel's
     // target), to compare the bytes it decodes with the core's order. Since 0125 (amendment 0022,
     // A1b) it asks whether a pause holds the intent, through a definer function, and reads
-    // neither `pauses` nor `transfers`. Nothing else (REQ-AR-3).
+    // neither `pauses` nor `transfers`. Since 0154 it reads a network's `backend` too, which its
+    // start-up environment check reads (REQ-KY-6). Nothing else (REQ-AR-3).
     (
         crate::SIGNER_ROLE,
         "SELECT",
@@ -327,7 +328,7 @@ pub const MATRIX: &[(&str, &str, &[&str])] = &[
             "admitted_tokens",
             "event_log(seq)",
             "intents",
-            "networks(network)",
+            "networks(network,backend)",
             "prepared_transactions",
             "signatures",
             "signed_transactions(id,intent_id)",
@@ -405,14 +406,19 @@ pub const MATRIX: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
-/// What the EVM endpoint reads: the endpoints' common tables and its login-to-network mapping
-/// (migration 0056).
+/// What the EVM endpoint reads: the endpoints' common tables, its login-to-network mapping
+/// (migration 0056), its ranges of tokens it does not admit, the history of admitted tokens and
+/// its read anomalies (migration 0152).
 const EVM_ENDPOINT_SELECT: &[&str] = &[
+    // Migration 0152: every token ever admitted on its network (S1 for a removed token).
+    "admitted_token_history",
     "admitted_tokens",
     "assets",
     "endpoint_scopes",
     "event_log",
     "evm_endpoint_networks",
+    // Migration 0152: its own read anomalies.
+    "evm_read_anomalies",
     "fee_position_readings",
     "final_heads",
     "intents",
@@ -423,6 +429,9 @@ const EVM_ENDPOINT_SELECT: &[&str] = &[
     "observation_ranges",
     "observation_watermarks",
     "observations",
+    // Migration 0152: the ranges of tokens it does not admit, apart from the watermark.
+    "other_token_gaps",
+    "other_token_ranges",
     "prepared_transactions",
     "reserve_readings",
     "reserves",
@@ -430,16 +439,19 @@ const EVM_ENDPOINT_SELECT: &[&str] = &[
     "signed_transactions",
 ];
 
-/// What the EVM endpoint appends: the endpoints' common records and the delivery account's fee
-/// position (migration 0110; the Kreivo endpoint's own is `KREIVO_ENDPOINT_INSERT`, migration 0130).
+/// What the EVM endpoint appends: the endpoints' common records, the delivery account's fee
+/// position (migration 0110; the Kreivo endpoint's own is `KREIVO_ENDPOINT_INSERT`, migration 0130),
+/// the ranges of tokens it does not admit and its read anomalies (migration 0152).
 const EVM_ENDPOINT_INSERT: &[&str] = &[
     "event_log",
+    "evm_read_anomalies",
     "fee_position_readings",
     "final_heads",
     "non_execution_proofs",
     "observation_outcomes",
     "observation_ranges",
     "observations",
+    "other_token_ranges",
     "prepared_transactions",
     "reserve_readings",
     "signed_transactions",

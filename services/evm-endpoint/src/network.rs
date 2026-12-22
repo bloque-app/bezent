@@ -148,7 +148,7 @@ pub async fn check<R: Rpc>(pair: &Pair<R>, id: &Identity) -> Result<Header, Stri
 async fn final_head<R: Rpc>(pair: &Pair<R>, id: &Identity) -> Result<Header, String> {
     let head = pair.final_point().await.map_err(|e| match e {
         Read::Disagree(d) => format!("DEC-12: the providers disagree at the finalized head: {d}"),
-        Read::Unavailable(u) => format!("AC-I4.1: the finalized head cannot be read: {u}"),
+        Read::Unavailable(u, _) => format!("AC-I4.1: the finalized head cannot be read: {u}"),
     })?;
     if head.number < id.pinned_number {
         return Err(format!(

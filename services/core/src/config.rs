@@ -86,7 +86,7 @@ pub struct Config {
     /// `statement = "disabled-test-only"` with `environment = "test"` (PR #50 review M2).
     pub statement: Option<Statement>,
     /// The liveness file the running core rewrites after each healthy cycle and `bezent-core
-    /// health` reads (issue #61). Left out, `/tmp/bezent-core.health`; a task whose root file
+    /// health` reads (issue #61). Left out, `/tmp/bezent-<uid>/core.health`; a task whose root file
     /// system is read-only names a writable path here.
     #[serde(default)]
     pub health_file: Option<PathBuf>,

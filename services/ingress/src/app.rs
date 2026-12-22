@@ -10,7 +10,7 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use serde::de::DeserializeOwned;
 use sqlx::PgPool;
@@ -147,8 +147,19 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Params<T> {
     }
 }
 
-/// The request and query surfaces.
+/// The request and query surfaces, answering each request within
+/// [`DEFAULT_REQUEST_TIMEOUT`].
 pub fn router(app: App) -> Router {
+    router_with(app, DEFAULT_REQUEST_TIMEOUT)
+}
+
+/// The request timeout of [`router`]: `request_timeout_ms`'s default.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// [`router`], answering each request within `timeout`: beyond it, the handler is dropped, its
+/// permit goes back, and the answer is `ERR-Overloaded` (issue #166).
+pub fn router_with(app: App, timeout: Duration) -> Router {
+    let timeout = timeout.max(Duration::from_millis(1));
     Router::new()
         .route("/health", get(query::health))
         .route("/v0/deposits", post(intake::deposit))
@@ -181,6 +192,14 @@ pub fn router(app: App) -> Router {
         .route("/v0/webhooks/deliveries", get(webhooks::api::deliveries))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(app.clone(), note_answers))
+        .layer(middleware::from_fn(
+            move |request: Request, next: Next| async move {
+                match tokio::time::timeout(timeout, next.run(request)).await {
+                    Ok(response) => response,
+                    Err(_) => ApiError::Overloaded.into_response(),
+                }
+            },
+        ))
         .with_state(app)
 }
 
@@ -307,7 +326,12 @@ pub async fn serve(
         shutdown.await;
         let _ = stop_tx.send(true);
     };
-    let served = run(listener, app, stopping)
+    // The request surface's listener has the public one's bounds (issue #166): a request timeout, a
+    // header-read timeout, a bounded head and connections.
+    let router = router_with(app, Duration::from_millis(config.request_timeout_ms.max(1)));
+    let bounds = crate::public::ListenerBounds::of_requests(&config);
+    tokio::spawn(stopping);
+    let served = crate::public::serve(listener, router, bounds, stop_rx.clone())
         .await
         .map_err(|e| format!("serving failed: {e}"));
     if let Some((task, dispatch_pool)) = dispatcher {

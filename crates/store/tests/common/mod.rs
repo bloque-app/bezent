@@ -658,6 +658,59 @@ pub async fn finalise_coordinate(
     .await;
 }
 
+/// A redemption as the Kreivo endpoint records it (kind `redemption`, event `Redeemed`), at
+/// (`issuing`, `block`, `\x<hash_hex>`, log 0): by `redeemer`, with on-chain reference
+/// `\x<reference_hex>`, redeeming `amount` of `asset`'s issuing asset, paid out to `destination` on
+/// the origin network `network`. What the core derives a withdrawal from (migration 0153): `asset`
+/// is given an issuing asset, `network` an `evm` backend and an admitted token of `asset`, each when
+/// it has none. Not final: a test that needs it final records the outcome.
+#[allow(clippy::too_many_arguments)]
+pub async fn redemption_observed(
+    pool: &PgPool,
+    issuing: &str,
+    block: i64,
+    hash_hex: &str,
+    redeemer: &str,
+    reference_hex: &str,
+    asset: &str,
+    amount: &str,
+    network: &str,
+    destination: &str,
+) {
+    exec(
+        pool,
+        &format!(
+            "DO $$ \
+             DECLARE issued TEXT; chain BIGINT; \
+             BEGIN \
+               UPDATE assets SET issuing_asset = 'issued-' || asset \
+                 WHERE asset = '{asset}' AND issuing_asset IS NULL; \
+               SELECT issuing_asset INTO issued FROM assets WHERE asset = '{asset}'; \
+               UPDATE networks SET backend = 'evm:' || (SELECT 9000 + count(*) FROM networks \
+                                                        WHERE backend IS NOT NULL) \
+                 WHERE network = '{network}' AND backend IS NULL; \
+               SELECT split_part(backend, ':', 2)::bigint INTO chain FROM networks \
+                 WHERE network = '{network}'; \
+               INSERT INTO admitted_tokens (network, token, asset, precision) \
+                 SELECT '{network}', 'token-for-' || a.asset, a.asset, a.precision FROM assets a \
+                 WHERE a.asset = '{asset}' AND NOT EXISTS (SELECT 1 FROM admitted_tokens k \
+                   WHERE k.network = '{network}' AND k.asset = a.asset) \
+                 ON CONFLICT DO NOTHING; \
+               INSERT INTO observations (network, block_number, block_hash, block_time, \
+                   position_kind, position_index, token, amount, sender, on_chain_reference, \
+                   executed, kind, detail) \
+               VALUES ('{issuing}', {block}, '\\x{hash_hex}', '{BLOCK_TIME}', 'log', 0, issued, \
+                   {amount}, '{redeemer}', '\\x{reference_hex}', TRUE, 'redemption', \
+                   jsonb_build_object('event', 'Redeemed', \
+                     'backend', jsonb_build_object('kind', 'evm', 'chain_id', chain), \
+                     'payout', jsonb_build_object('address', '{destination}'))) \
+               ON CONFLICT DO NOTHING; \
+             END $$"
+        ),
+    )
+    .await;
+}
+
 /// [`finalise_coordinate`] for the source transfer `id` is bound to; nothing when it is unbound.
 pub async fn finalise_source(pool: &PgPool, id: i64) {
     let source: Option<(String, i64, String, String, i64, String, String)> = sqlx::query_as(

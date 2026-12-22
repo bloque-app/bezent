@@ -17,8 +17,8 @@ use alloy::primitives::{Address, B256, Bytes, U256, keccak256};
 use bezent_evm_endpoint::broadcast::Broadcast;
 use bezent_evm_endpoint::evm::{self, Contracts, Delivery, Gas};
 use bezent_evm_endpoint::network::{Declarations, Token};
-use bezent_evm_endpoint::observe::{Follower, Watch};
-use bezent_evm_endpoint::pair::Pair;
+use bezent_evm_endpoint::observe::{Follower, Memory, Watch};
+use bezent_evm_endpoint::pair::{FeePolicy, Pair};
 use bezent_evm_endpoint::proof::Prover;
 use bezent_evm_endpoint::rpc::mock::{MockChain, MockRpc};
 use bezent_evm_endpoint::rpc::{Receipt, Tx};
@@ -261,6 +261,19 @@ pub async fn start_signer_on(
     chain_id: u64,
     key: &str,
 ) -> (SignerLink, Lane) {
+    start_signer_with(connect, vault, network, chain_id, key, json!({})).await
+}
+
+/// As [`start_signer_on`], the network's declaration also carrying the members of `extra` (a
+/// fee ceiling tighter than the default, GHSA-4m53-4h57-cq3m).
+pub async fn start_signer_with(
+    connect: &PgConnectOptions,
+    vault: Contracts,
+    network: &str,
+    chain_id: u64,
+    key: &str,
+    extra: serde_json::Value,
+) -> (SignerLink, Lane) {
     let dir = temp_dir();
     let keys_path = dir.join("keys.json");
     std::fs::write(
@@ -282,18 +295,23 @@ pub async fn start_signer_on(
         allow: None,
     };
     let config_path = dir.join("signer.json");
-    std::fs::write(
-        &config_path,
-        serde_json::to_vec(&json!({
-            "socket": dir.join("s.sock"),
-            "callers": [{"name": caller.name, "uid": uid, "token_sha256": caller.token_sha256}],
-            "networks": [{"id": network, "environment": "test", "chain_id": chain_id,
+    let mut declared = json!({"id": network, "environment": "test", "chain_id": chain_id,
                           "cancel_max_fee_per_gas": MAX_FEE.to_string(),
                           // What a payout's bytes must name (audit must-fix 2).
                           "delivery": {"roles": vault.roles.to_string(),
                                        "multisend": vault.multisend.to_string(),
                                        "emitter": vault.emitter.to_string(),
-                                       "role": "bezent.delivery"}}],
+                                       "role": "bezent.delivery"}});
+    declared
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({
+            "socket": dir.join("s.sock"),
+            "callers": [{"name": caller.name, "uid": uid, "token_sha256": caller.token_sha256}],
+            "networks": [declared],
             "keys": {"backend": "file", "path": keys_path},
             // The cap is in the origin token's minor units: high enough for an 18-decimal token.
             "bindings": [{"key": key, "network": network, "purposes": ["payout", "cancel"],
@@ -335,6 +353,16 @@ pub async fn start_signer_on(
     )
 }
 
+/// The priority fee's bounds the fixture declares: Polygon's floor of 25 gwei, four times the base
+/// fee, and a tolerance of 25 gwei (GHSA-36gm-47hq-pfx7).
+pub fn fee_policy() -> FeePolicy {
+    FeePolicy {
+        min_priority_fee: 25_000_000_000,
+        base_multiple: 4,
+        tolerance: 25_000_000_000,
+    }
+}
+
 /// The endpoint over a test database, two providers and an in-process signer.
 pub struct Fixture {
     /// The migration owner's pool, for reading anything.
@@ -365,6 +393,8 @@ pub struct Fixture {
     /// The declared directing contracts and their first blocks (F-018). Empty unless a test
     /// declares one.
     pub directing: Vec<(Address, u64)>,
+    /// What the follower keeps from one pass to the next, as the running endpoint keeps it.
+    pub memory: Memory,
 }
 
 impl Fixture {
@@ -407,6 +437,7 @@ impl Fixture {
             declarations: declarations(),
             convertibles: vec![(usdt0(), pool_address())],
             directing: Vec::new(),
+            memory: Memory::default(),
         }
     }
 
@@ -427,6 +458,7 @@ impl Fixture {
             start_block: 1,
             max_range: 4,
             max_ranges_per_step: 1_000,
+            memory: &self.memory,
         }
     }
 
@@ -455,6 +487,7 @@ impl Fixture {
                 max_gas: 500_000,
                 max_fee: MAX_FEE,
                 margin_percent: 130,
+                fees: fee_policy(),
             },
         }
     }
@@ -794,4 +827,14 @@ pub fn delivery(reference: B256, amount: u128) -> Delivery {
 /// An empty output for `eth_call`.
 pub fn ok_call() -> Result<Bytes, (String, Option<Bytes>)> {
     Ok(Bytes::from(vec![0u8; 32]))
+}
+
+/// The other tokens' stream's bounds for one pass in a test: the service's default budget (20 s),
+/// a read limit of 5 s (a mock answers at once or never), and `max_tries`.
+pub fn other_bounds(max_tries: u64) -> bezent_evm_endpoint::observe::OtherBounds {
+    bezent_evm_endpoint::observe::OtherBounds {
+        budget: std::time::Duration::from_secs(20),
+        read_limit: std::time::Duration::from_secs(5),
+        max_tries,
+    }
 }

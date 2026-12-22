@@ -48,12 +48,39 @@ pub struct Config {
     #[serde(default = "default_acquire_timeout_ms")]
     pub acquire_timeout_ms: u64,
     /// The largest number of requests taken in at once; one more is refused with `ERR-Overloaded`
-    /// (`REQ-LM-4`).
+    /// (`REQ-LM-4`). Every `Requester` route spends one permit while it runs, not only the four
+    /// intake routes: query, webhook-registration and delivery reads count too, so a burst of
+    /// cheap reads can use up permits a deposit would need. Size it for all of them together.
     #[serde(default = "default_max_in_flight")]
     pub max_in_flight: usize,
     /// The largest number of log positions one read of the sequenced log covers (`REQ-ST-4`).
     #[serde(default = "default_log_page")]
     pub log_page: i64,
+    /// The longest a request may take, from its head read to its answer, in milliseconds: 60 s by
+    /// default, above the statement bound; beyond, `ERR-Overloaded` (issue #166).
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+    /// The longest a request's head may take to arrive from its first byte, and a new connection's
+    /// first byte from its accept, in milliseconds: 30 s by default; beyond, the connection is
+    /// closed (issue #166).
+    #[serde(default = "default_header_read_timeout_ms")]
+    pub header_read_timeout_ms: u64,
+    /// The longest a connection may stay idle between requests, its answers written, in
+    /// milliseconds: 650 s by default; then it is closed (issue #166). It must stay above the idle
+    /// timeout of the load balancer in front of this listener (600 s planned for the ALB): a
+    /// server that closes first leaves the balancer reusing a connection that is gone, and the
+    /// requester sees sporadic 502s (`deploy/health.md`, "The request listener's idle timeout").
+    #[serde(default = "default_idle_timeout_ms")]
+    pub idle_timeout_ms: u64,
+    /// The longest one exchange may hold a connection, from a request's first byte to its answer's
+    /// last byte written, in milliseconds: 120 s by default (issue #166).
+    #[serde(default = "default_connection_timeout_ms")]
+    pub connection_timeout_ms: u64,
+    /// Connections the listener holds open at once: 1024 by default, four times the requests taken
+    /// in at once, so keep-alive connections of many requesters fit. One more is answered
+    /// `ERR-Overloaded` and closed (issue #166).
+    #[serde(default = "default_max_http_connections")]
+    pub max_http_connections: usize,
     /// Webhooks to requesters (`REQ-ST-5`); none without this section.
     #[serde(default)]
     pub webhooks: Option<WebhooksConfig>,
@@ -336,6 +363,21 @@ fn default_max_in_flight() -> usize {
 fn default_log_page() -> i64 {
     500
 }
+fn default_request_timeout_ms() -> u64 {
+    60_000
+}
+fn default_header_read_timeout_ms() -> u64 {
+    30_000
+}
+fn default_idle_timeout_ms() -> u64 {
+    650_000
+}
+fn default_connection_timeout_ms() -> u64 {
+    120_000
+}
+fn default_max_http_connections() -> usize {
+    1024
+}
 
 impl Config {
     /// Reads the configuration from a TOML file.
@@ -457,6 +499,11 @@ impl fmt::Debug for Config {
             .field("acquire_timeout_ms", &self.acquire_timeout_ms)
             .field("max_in_flight", &self.max_in_flight)
             .field("log_page", &self.log_page)
+            .field("request_timeout_ms", &self.request_timeout_ms)
+            .field("header_read_timeout_ms", &self.header_read_timeout_ms)
+            .field("idle_timeout_ms", &self.idle_timeout_ms)
+            .field("connection_timeout_ms", &self.connection_timeout_ms)
+            .field("max_http_connections", &self.max_http_connections)
             .field("webhooks", &self.webhooks)
             .field("public", &self.public)
             .finish()
@@ -511,6 +558,20 @@ mod tests {
         .unwrap();
         assert!(!format!("{config:?}").contains("hunter2"));
         assert_eq!(config.max_in_flight, 256);
+        // Issue #166: the request listener's bounds, generous for legitimate callers: the request
+        // bound is above the statement bound, and connections outnumber the requests in flight.
+        assert_eq!(
+            (
+                config.request_timeout_ms,
+                config.header_read_timeout_ms,
+                config.idle_timeout_ms,
+                config.connection_timeout_ms,
+                config.max_http_connections
+            ),
+            (60_000, 30_000, 650_000, 120_000, 1024)
+        );
+        assert!(config.request_timeout_ms > config.statement_timeout_ms);
+        assert!(config.max_http_connections > config.max_in_flight);
 
         // Nor the dispatcher's own login (PR #55 review M2).
         let config: Config = toml::from_str(

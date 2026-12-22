@@ -42,7 +42,7 @@ Then the service's health (`deploy/health.md`: a container's `health` subcommand
    (`REQ-IC-1`, `AC-I4.1`). Do not work around it. Fix the declaration or the endpoint it points at, from the deployment's
    own notes; the service must never run against a network that is not the one declared.
 2. **An observer behind** (`observer_lag_estimate_seconds` above 60 for a network, an estimate of `NFR-6`'s lag; see `alerts.md`): look at the endpoint's health file and
-   its log. Beyond the route's budget the reserve check stalls and pauses the asset (`pages/reserve.md`).
+   its log. Beyond the route's budget the reserve check stalls and pauses the asset (`pages/reserve.md`). On an EVM network, a lag that does not clear and a gap on the same one block pass after pass may be a block with more logs than the providers answer: see "A one-block gap that never reads" in `alerts.md` for how to confirm it and the remedy (a provider with a higher result cap).
 3. **A store that cannot be reached** for five minutes: the services keep trying and every service's cycle reports it.
    Restore the store from the deployment's own notes. After a restore, re-run the grants (`crates/store/README.md`; F-001
    NOTES) and let each service verify its login at start.
