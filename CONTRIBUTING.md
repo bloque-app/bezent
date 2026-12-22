@@ -74,8 +74,15 @@ A pull request:
   GPL-3.0-or-later, the other code Apache-2.0 OR MIT, documents CC-BY-4.0;
 - is signed off (below).
 
-A maintainer reviews it. `CODEOWNERS` routes reviews: changes to `SPEC.md` and `amendments/` need the spec owner's
-approval. Workflows that need secrets do not run them for pull requests from forks; the tests fall back to public
+Open it against `develop`, the default branch. A pull request from a branch of this repository merges on its own
+(a merge commit) once the checks `develop`'s ruleset requires pass; `.github/workflows/auto-merge.yml` turns
+auto-merge on when it is opened or marked ready. To hold one, keep it a draft or run `gh pr merge --disable-auto`.
+A pull request from a fork is merged by a maintainer.
+
+Review by hand happens at the promotion: a pull request from `develop` into `main`, which needs the code owners'
+approval under `main`'s protection. `CODEOWNERS` routes those reviews: changes to `SPEC.md` and `amendments/` need
+the spec owner's approval. Releases are tagged on `main`. After a promotion, a pull request from `main` into
+`develop` brings the merge commit back. Workflows that need secrets do not run them for pull requests from forks; the tests fall back to public
 endpoints.
 
 ## Sign-off: the Developer Certificate of Origin
