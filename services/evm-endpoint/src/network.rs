@@ -243,6 +243,21 @@ impl Declarations {
         let (a, t) = it.next()?;
         it.next().is_none().then_some((*a, t))
     }
+
+    /// Refuses a declared directing contract that is an origin token admitted on `network`
+    /// (`REQ-AS-11`): directing code moves an admitted token; it is none.
+    pub fn check_directing(
+        &self,
+        network: &str,
+        directing: &[(Address, u64)],
+    ) -> Result<(), String> {
+        match directing.iter().find(|(a, _)| self.tokens.contains_key(a)) {
+            Some((a, _)) => Err(format!(
+                "refusing to start: directing.address {a} is an origin token admitted on {network} (REQ-AS-11)"
+            )),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The login must be mapped to `network` in `evm_endpoint_networks` (migration 0056, `DEC-8`,

@@ -15,7 +15,9 @@ use alloy::primitives::{Address, B256, U256};
 use bezent_evm_endpoint::evm;
 use bezent_evm_endpoint::observe::Step;
 use bezent_evm_endpoint::rpc::mock::MockChain;
-use common::{CHAIN_ID, Fixture, depositor, transfer_log, usdc, usdt0, vault};
+use common::{
+    CHAIN_ID, Fixture, declarations, depositor, pool_address, transfer_log, usdc, usdt0, vault,
+};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 type Row = (
@@ -535,6 +537,77 @@ async fn ac_a6_6_inv_10_a_directed_log_after_the_vaults_self_transfer_is_unpaire
         .await,
         0
     );
+}
+
+/// A conversion's output is never a directed arrival (issue #124 item 2, `REQ-CV-2`): the pool that
+/// was paid a convertible pays the admitted token to the vault, and a `Directed` log naming the pool
+/// and that amount follows it. The transfer stays a `Conversion` and the log is unpaired.
+#[sqlx::test(migrator = "bezent_store::MIGRATOR")]
+async fn ac_a6_6_req_cv_2_a_directed_log_after_a_conversions_output_is_unpaired(
+    pool: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    let (f, block) = declared(pool, connect).await;
+    let amount = U256::from(998);
+    transfer_log(
+        &f.chain,
+        block,
+        0,
+        tx(1),
+        usdt0(),
+        vault(),
+        pool_address(),
+        U256::from(1_000),
+    );
+    transfer_log(
+        &f.chain,
+        block,
+        1,
+        tx(1),
+        usdc(),
+        pool_address(),
+        vault(),
+        amount,
+    );
+    directed_log(
+        &f.chain,
+        block,
+        2,
+        tx(1),
+        directing(),
+        pool_address(),
+        amount,
+        account(),
+    );
+    f.advance(2);
+    caught_up(&f).await;
+    let got: Vec<_> = rows(&f).await.into_iter().map(|r| (r.1, r.3)).collect();
+    let want = [
+        (0, "ConversionInput"),
+        (1, "Conversion"),
+        (2, "UnpairedDirection"),
+    ];
+    let want: Vec<_> = want.into_iter().map(|(i, e)| (i, e.to_owned())).collect();
+    assert_eq!(got, want);
+    assert_eq!(
+        f.count("SELECT count(*) FROM observations WHERE kind = 'directed_arrival'")
+            .await,
+        0
+    );
+}
+
+/// `REQ-AS-11` (issue #124 item 4): the endpoint refuses to start with a directing contract that is
+/// an admitted token.
+#[test]
+fn req_as_11_a_directing_address_that_is_an_admitted_token_is_refused_at_start() {
+    let d = declarations();
+    assert_eq!(d.check_directing("polygon", &[]), Ok(()));
+    assert_eq!(d.check_directing("polygon", &[(directing(), 1)]), Ok(()));
+    let why = d
+        .check_directing("polygon", &[(directing(), 1), (usdc(), 1)])
+        .unwrap_err();
+    assert!(why.contains("admitted on polygon"), "{why}");
+    assert!(why.contains(&usdc().to_string()), "{why}");
 }
 
 /// `d-refund-dest-swaps`: the pair is an arrival only with a refund the contract could have emitted. A
