@@ -251,15 +251,21 @@ pub struct SupplyMismatch {
     pub difference: String,
 }
 
-/// The difference a supply reading `r` records: issuance minus the component's count, or
-/// `unknown`.
+/// The difference the supply reading aliased `$r` records: issuance minus the component's count,
+/// or `unknown`.
 macro_rules! difference {
-    () => {
-        "CASE WHEN r.detail ->> 'issuance' ~ '^[0-9]{1,78}$' \
-              AND r.detail ->> 'contract_supply' ~ '^[0-9]{1,78}$' \
-             THEN ((r.detail ->> 'issuance')::numeric \
-                   - (r.detail ->> 'contract_supply')::numeric)::text \
-             ELSE 'unknown' END"
+    ($r:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $r,
+            ".detail ->> 'issuance' ~ '^[0-9]{1,78}$' AND ",
+            $r,
+            ".detail ->> 'contract_supply' ~ '^[0-9]{1,78}$' THEN ((",
+            $r,
+            ".detail ->> 'issuance')::numeric - (",
+            $r,
+            ".detail ->> 'contract_supply')::numeric)::text ELSE 'unknown' END"
+        )
     };
 }
 
@@ -267,29 +273,47 @@ macro_rules! difference {
 const MISMATCH: &str = concat!(
     "SELECT r.id, r.network, r.block_number, r.block_hash, \
         r.detail ->> 'contract_supply', r.detail ->> 'issuance', ",
-    difference!(),
+    difference!("r"),
     " FROM reserve_readings r \
     JOIN networks n ON n.network = r.network AND n.role = 'issuing' \
     WHERE r.kind = 'supply' AND r.mismatch"
 );
 
-/// Every known supply reading of the issuing asset `$1` names on the issuing network, in block
-/// order, with its difference and whether the reading before it was flagged and with what
-/// difference. An unknown reading that is not flagged says nothing of the mismatch and is left out.
-const SUPPLY_RUN: &str = concat!(
+/// The flagged supply readings of the issuing asset `$1` names on the issuing network that start a
+/// mismatch event, oldest first.
+///
+/// Each flagged reading is compared with its predecessor: the latest reading before it, in
+/// `(block_number, id)` order, of the same network and subject that is either flagged or known. An
+/// unknown reading that is not flagged says nothing of the mismatch and is passed over. It is an
+/// event when there is no predecessor, the predecessor is not flagged, or its difference differs.
+///
+/// Nothing is remembered between calls, so a reading recorded late, at an older block, is taken
+/// into account. The cost follows the number of flagged readings, not the length of the history:
+/// `reserve_readings_supply_flagged` finds them, and `reserve_readings_supply_run` finds each
+/// predecessor with one probe (migration 0156). The filters below repeat those indexes' predicates.
+const SUPPLY_EVENTS: &str = concat!(
     "SELECT r.id, r.network, r.block_number, r.block_hash, \
-        r.detail ->> 'contract_supply' AS contract_supply, r.detail ->> 'issuance' AS issuance, ",
-    difference!(),
-    " AS difference, r.mismatch, \
-        lag(r.mismatch) OVER w AS before_flagged, \
-        lag(",
-    difference!(),
-    ") OVER w AS before_difference \
-    FROM reserve_readings r \
+        r.detail ->> 'contract_supply', r.detail ->> 'issuance', ",
+    difference!("r"),
+    " FROM reserve_readings r \
     JOIN networks n ON n.network = r.network AND n.role = 'issuing' \
-    WHERE r.kind = 'supply' AND (r.mismatch OR r.amount IS NOT NULL) \
+    LEFT JOIN LATERAL ( \
+        SELECT p.mismatch, ",
+    difference!("p"),
+    " AS difference \
+        FROM reserve_readings p \
+        WHERE p.kind = 'supply' AND (p.mismatch OR p.amount IS NOT NULL) \
+          AND p.network = r.network AND p.subject = r.subject \
+          AND (p.block_number, p.id) < (r.block_number, r.id) \
+        ORDER BY p.block_number DESC, p.id DESC \
+        LIMIT 1 \
+    ) AS prior ON true \
+    WHERE r.kind = 'supply' AND r.mismatch \
       AND r.subject = (SELECT a.issuing_asset FROM assets a WHERE a.asset = $1) \
-    WINDOW w AS (PARTITION BY r.network ORDER BY r.block_number, r.id)"
+      AND (prior.mismatch IS NOT TRUE OR prior.difference IS DISTINCT FROM ",
+    difference!("r"),
+    ") \
+    ORDER BY r.id"
 );
 
 type MismatchRow = (
@@ -326,17 +350,10 @@ pub async fn supply_mismatches(
     conn: &mut PgConnection,
     asset: &str,
 ) -> sqlx::Result<Vec<SupplyMismatch>> {
-    let rows: Vec<MismatchRow> = sqlx::query_as(&format!(
-        "SELECT e.id, e.network, e.block_number, e.block_hash, e.contract_supply, e.issuance, \
-                e.difference \
-         FROM ({SUPPLY_RUN}) AS e \
-         WHERE e.mismatch \
-           AND (e.before_flagged IS NOT TRUE OR e.before_difference IS DISTINCT FROM e.difference) \
-         ORDER BY e.id"
-    ))
-    .bind(asset)
-    .fetch_all(&mut *conn)
-    .await?;
+    let rows: Vec<MismatchRow> = sqlx::query_as(SUPPLY_EVENTS)
+        .bind(asset)
+        .fetch_all(&mut *conn)
+        .await?;
     Ok(rows.into_iter().map(mismatch).collect())
 }
 
