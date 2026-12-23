@@ -285,6 +285,14 @@ stop working as soon as it runs. As the migration owner, on the release's store:
    bezent-migrate --url-file /run/secrets/owner-db-url --login <each service and operator login>...
    ```
 
+   A deployment may declare one external login that only reads, as `[reader]` in the `--config` file
+   (`services/migrate/src/owner.rs`). The grants check then accepts `CONNECT` on the database, `USAGE` on one
+   schema, `SELECT` on the named views of it and `EXECUTE` on one function of it, by exact name and none with grant
+   option, and nothing else. It also reports that login if it is a superuser, can create roles or databases, can
+   replicate, bypasses row security, has no expiry date, owns anything, holds a grant elsewhere, or has any
+   membership but the owner's `ADMIN OPTION` on it. It does not judge what the views and the function give out. A
+   declared login that does not exist is reported in one line and is not a finding.
+
    The owner may be a superuser or, on a managed server that has none, a login with `CREATEROLE` and `CREATEDB`
    that owns the database (on AWS RDS, the master user: `rds_superuser` is not a superuser). From PostgreSQL 16 a
    role that creates a role is recorded as a member of it with `ADMIN OPTION`; the migrations keep that and drop

@@ -593,9 +593,38 @@ SELECT p, obj FROM held ORDER BY 1, 2";
 /// calls). Any other grantee (a login, a `pg_*` role, a role the matrix does not name) and any
 /// default privilege (`ALTER DEFAULT PRIVILEGES`) is listed.
 pub async fn stray_grants(conn: &mut PgConnection) -> sqlx::Result<Vec<String>> {
+    stray_grants_beyond(conn, None).await
+}
+
+/// An external login that only reads, as a deployment declares it: `CONNECT` on the store's
+/// database, `USAGE` on one schema, `SELECT` on the named views of it and `EXECUTE` on one function
+/// of it. Names are exact: there is no pattern, and nothing stands for "all of the schema".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclaredReader {
+    /// The login's name.
+    pub login: String,
+    /// The schema.
+    pub schema: String,
+    /// The views of the schema, without the schema's name.
+    pub views: Vec<String>,
+    /// The function of the schema, without the schema's name and with its argument types:
+    /// `name()` or `name(integer,text)`.
+    pub function: String,
+}
+
+/// [`stray_grants`], accounting also for `reader`'s declared grants: exactly those, none of them
+/// with grant option. A grant of the reader's beyond them is listed like anyone else's.
+pub async fn stray_grants_beyond(
+    conn: &mut PgConnection,
+    reader: Option<&DeclaredReader>,
+) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar(STRAY)
         .bind(ROLES)
         .bind(PUBLIC_FUNCTIONS)
+        .bind(reader.map(|r| r.login.as_str()))
+        .bind(reader.map(|r| r.schema.as_str()))
+        .bind(reader.map_or(&[][..], |r| &r.views[..]))
+        .bind(reader.map(|r| r.function.as_str()))
         .fetch_all(conn)
         .await
 }
@@ -604,6 +633,8 @@ const STRAY: &str = "\
 WITH objs AS (
     SELECT 'relation ' || c.oid::regclass::text AS obj, c.relowner AS owner,
            '{}'::text[] AS public_ok,
+           CASE WHEN c.relkind = 'v' AND n.nspname = $4 AND c.relname::text = ANY ($5)
+                THEN ARRAY['SELECT'] ELSE '{}'::text[] END AS reader_ok,
            aclexplode(coalesce(c.relacl,
                                acldefault((CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END)::\"char\",
                                           c.relowner))) AS a
@@ -612,7 +643,7 @@ WITH objs AS (
       AND c.relkind IN ('r', 'v', 'm', 'p', 'f', 'S')
     UNION ALL
     SELECT 'column ' || c.oid::regclass::text || '.' || quote_ident(a.attname::text), c.relowner,
-           '{}'::text[], aclexplode(a.attacl)
+           '{}'::text[], '{}'::text[], aclexplode(a.attacl)
     FROM pg_attribute a
     JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%'
@@ -623,26 +654,37 @@ WITH objs AS (
                      AND (f.prorettype = 'trigger'::regtype
                           OR f.oid::regprocedure::text = ANY ($2))
                 THEN ARRAY['EXECUTE'] ELSE '{}'::text[] END,
+           CASE WHEN n.nspname = $4 AND f.prokind = 'f'
+                     AND f.proname::text || '(' || coalesce((
+                             SELECT string_agg(format_type(t.type, NULL), ',' ORDER BY t.ord)
+                             FROM unnest(f.proargtypes::oid[]) WITH ORDINALITY AS t(type, ord)), '')
+                         || ')' = $6
+                THEN ARRAY['EXECUTE'] ELSE '{}'::text[] END,
            aclexplode(coalesce(f.proacl, acldefault('f', f.proowner)))
     FROM pg_proc f JOIN pg_namespace n ON n.oid = f.pronamespace
     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%'
     UNION ALL
     SELECT 'schema ' || n.nspname, n.nspowner,
            CASE WHEN n.nspname = 'public' THEN ARRAY['USAGE'] ELSE '{}'::text[] END,
+           CASE WHEN n.nspname = $4 THEN ARRAY['USAGE'] ELSE '{}'::text[] END,
            aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner)))
     FROM pg_namespace n
     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%'
     UNION ALL
-    SELECT 'database', d.datdba, ARRAY['CONNECT'],
+    SELECT 'database', d.datdba, ARRAY['CONNECT'], ARRAY['CONNECT'],
            aclexplode(coalesce(d.datacl, acldefault('d', d.datdba)))
     FROM pg_database d WHERE d.datname = current_database()
 )
 SELECT obj || ': ' || (a).privilege_type || ' to '
        || CASE WHEN (a).grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid((a).grantee)::text END
+       || CASE WHEN (a).is_grantable AND pg_get_userbyid((a).grantee)::text = $3
+               THEN ' WITH GRANT OPTION' ELSE '' END
 FROM objs
 WHERE (a).grantee <> owner
   AND NOT ((a).grantee <> 0 AND pg_get_userbyid((a).grantee)::text = ANY ($1))
   AND NOT ((a).grantee = 0 AND (a).privilege_type = ANY (public_ok))
+  AND NOT ($3::text IS NOT NULL AND (a).grantee <> 0 AND pg_get_userbyid((a).grantee)::text = $3
+           AND (a).privilege_type = ANY (reader_ok) AND NOT (a).is_grantable)
 UNION ALL
 SELECT 'default privileges of ' || pg_get_userbyid(d.defaclrole)::text || ' on '
        || d.defaclobjtype::text || ': ' || d.defaclacl::text
