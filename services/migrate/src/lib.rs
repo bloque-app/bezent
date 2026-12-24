@@ -24,7 +24,7 @@
 
 pub mod owner;
 
-use bezent_store::grants::{self, PUBLIC_FUNCTIONS, ROLES};
+use bezent_store::grants::{self, DeclaredReader, PUBLIC_FUNCTIONS, ROLES};
 use std::borrow::Cow;
 use std::time::Duration;
 
@@ -300,6 +300,17 @@ pub async fn catalogue_findings(
     conn: &mut PgConnection,
     logins: &[String],
 ) -> Result<Vec<String>, String> {
+    catalogue_findings_with_reader(conn, logins, None).await
+}
+
+/// [`catalogue_findings`] on a deployment that declares an external read-only login: that login's
+/// declared grants are accounted for, and the login itself is looked at ([`reader_findings`]). A
+/// reader that does not exist holds nothing, so it adds no finding.
+pub async fn catalogue_findings_with_reader(
+    conn: &mut PgConnection,
+    logins: &[String],
+    reader: Option<&DeclaredReader>,
+) -> Result<Vec<String>, String> {
     let read = |e: sqlx::Error| format!("cannot read the catalogue: {e}");
     // The owner is the login running this, and is expected whatever else it is a member of.
     let owner: String = sqlx::query_scalar("SELECT session_user::text")
@@ -307,13 +318,19 @@ pub async fn catalogue_findings(
         .await
         .map_err(read)?;
     let logins: Vec<String> = logins.iter().cloned().chain([owner.clone()]).collect();
-    let mut found = grants::stray_grants(&mut *conn).await.map_err(read)?;
+    let mut found = grants::stray_grants_beyond(&mut *conn, reader)
+        .await
+        .map_err(read)?;
+    if let Some(reader) = reader {
+        found.extend(reader_findings(&mut *conn, &reader.login, &owner).await?);
+    }
     found.extend(separation_findings(&mut *conn, &owner).await?);
     found.extend(
         grants::stray_members(&mut *conn, &logins)
             .await
             .map_err(read)?,
     );
+    found.extend(grants::stray_maintainers(&mut *conn).await.map_err(read)?);
     for role in ROLES {
         if grants::held(&mut *conn, role).await.map_err(read)? != grants::expected(role) {
             found.push(format!(
@@ -329,6 +346,91 @@ pub async fn catalogue_findings(
     }
     Ok(found)
 }
+
+/// Whether the server has a role called `login`.
+pub async fn role_exists(conn: &mut PgConnection, login: &str) -> Result<bool, String> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)")
+        .bind(login)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| format!("cannot read the catalogue: {e}"))
+}
+
+/// What the grants query cannot say of a declared reader. Reports
+///
+/// - an attribute a reader has no use for (superuser, creating roles or databases, replication,
+///   bypassing row security), and a login with no expiry date;
+/// - any membership, in either direction, but one: the owner holding ADMIN OPTION on the reader,
+///   without INHERIT or SET, which PostgreSQL 16 or later records of a role that creates another;
+/// - anything the reader owns, on the whole server;
+/// - a grant to it that the catalogue-wide query does not read: on a type, a language or any other
+///   kind of object, on one of the server's own, or in another database.
+///
+/// Lines are role and object names only.
+async fn reader_findings(
+    conn: &mut PgConnection,
+    reader: &str,
+    owner: &str,
+) -> Result<Vec<String>, String> {
+    sqlx::query_scalar(READER)
+        .bind(reader)
+        .bind(owner)
+        .fetch_all(conn)
+        .await
+        .map_err(|e| format!("cannot read the catalogue: {e}"))
+}
+
+const READER: &str = "\
+WITH reader AS (
+    SELECT * FROM pg_roles WHERE rolname = $1
+), here AS (
+    SELECT oid FROM pg_database WHERE datname = current_database()
+), deps AS (
+    SELECT d.* FROM pg_shdepend d JOIN reader r ON d.refobjid = r.oid
+    WHERE d.refclassid = 'pg_authid'::regclass
+), named AS (
+    -- An object of another database cannot be described from here: its database is named.
+    SELECT d.deptype, d.dbid, d.classid, d.objid,
+           CASE WHEN d.dbid = 0 OR d.dbid = here.oid
+                THEN pg_describe_object(d.classid, d.objid, d.objsubid)
+                ELSE 'an object in database ' || (SELECT datname::text FROM pg_database
+                                                  WHERE oid = d.dbid)
+           END AS what
+    FROM deps d, here
+)
+SELECT 'the declared reader ' || $1 || ' ' || x.what FROM (
+    SELECT a.what FROM reader r,
+        LATERAL (VALUES (r.rolsuper, 'is a superuser'),
+                        (r.rolcreaterole, 'can create roles'),
+                        (r.rolcreatedb, 'can create databases'),
+                        (r.rolreplication, 'can replicate'),
+                        (r.rolbypassrls, 'bypasses row security'),
+                        (coalesce(r.rolvaliduntil, 'infinity') = 'infinity', 'has no expiry date'))
+            AS a(has, what)
+    WHERE a.has
+    UNION
+    SELECT 'is a member of ' || g.rolname::text
+    FROM pg_auth_members m JOIN reader r ON m.member = r.oid JOIN pg_roles g ON g.oid = m.roleid
+    UNION
+    SELECT 'owns ' || n.what FROM named n WHERE n.deptype = 'o'
+    UNION
+    SELECT 'holds another grant: ' || n.what FROM named n, here
+    WHERE n.deptype IN ('a', 'r')
+      -- What the catalogue-wide query reads: this database, and the relations, functions and
+      -- schemas in it that are not the server's own.
+      AND NOT (n.classid = 'pg_database'::regclass AND n.objid = here.oid)
+      AND NOT (n.dbid = here.oid
+               AND n.classid IN ('pg_class'::regclass, 'pg_proc'::regclass,
+                                 'pg_namespace'::regclass)
+               AND (SELECT coalesce(i.schema, i.name) !~ '^(pg_|information_schema$)'
+                    FROM pg_identify_object(n.classid, n.objid, 0) i))
+) x
+UNION ALL
+SELECT u.rolname::text || ' is a member of the declared reader ' || $1
+FROM pg_auth_members m JOIN reader r ON m.roleid = r.oid JOIN pg_roles u ON u.oid = m.member
+WHERE NOT (u.rolname = $2 AND m.admin_option AND NOT m.inherit_option AND NOT m.set_option)
+GROUP BY u.rolname
+ORDER BY 1";
 
 /// The separation of the owner and the logins from the store's roles, which the migrations record
 /// but do not enforce (the owner can re-grant itself a role, or give one a password): a tripwire

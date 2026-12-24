@@ -20,7 +20,8 @@
 //!   release.
 //! - Once the store is at the release it runs the catalogue-wide grants check (`--grants`, default
 //!   `enforce`): `--login` names each service and operator login this deployment made, so that they
-//!   are not reported as strays.
+//!   are not reported as strays. A `--config` file may also declare one external read-only login
+//!   (`[reader]`), whose exact grants are then accepted and whose login is checked (`owner.rs`).
 //! - It refuses a login that is a member of a service's role.
 //! - A wait for a lock longer than `--lock-timeout` seconds (default 300; 0 waits for ever) fails the
 //!   run with a clear error, instead of queueing behind a lock another session holds.
@@ -49,7 +50,8 @@ const USAGE: &str = "usage: bezent-migrate (--config <path> | --url-file <path> 
                            the process environment)
   --check                  change nothing; exit 3 if migrations are pending, 4 if the history diverges
   --login <name>           a service or operator login of this deployment (not a stray); repeatable
-                           (a --config file can list them as `logins`)
+                           (a --config file can list them as `logins`, and can declare one
+                           external read-only login as [reader])
   --grants <mode>          enforce (default), report or skip the catalogue-wide grants check
   --lock-timeout <seconds> fail instead of waiting longer than this for a lock (default 300; 0 = wait)
 Each migration commits on its own: a failure at version N leaves the versions before N applied, exits 1
@@ -231,12 +233,22 @@ async fn run(args: Args) -> Result<ExitCode, String> {
     }
     let mut conn = pool.acquire().await.map_err(|e| format!("store: {e}"))?;
     let mut logins = args.logins.clone();
+    let mut reader = None;
     if let Some(path) = &args.config {
-        logins.extend(
-            bezent_migrate::owner::OwnerConfig::from_file(std::path::Path::new(path))?.logins,
+        let config = bezent_migrate::owner::OwnerConfig::from_file(std::path::Path::new(path))?;
+        logins.extend(config.logins);
+        reader = config.reader.map(|r| r.declared());
+    }
+    if let Some(reader) = &reader
+        && !bezent_migrate::role_exists(&mut conn, &reader.login).await?
+    {
+        println!(
+            "grants: the declared reader {} does not exist",
+            reader.login
         );
     }
-    let findings = bezent_migrate::catalogue_findings(&mut conn, &logins).await?;
+    let findings =
+        bezent_migrate::catalogue_findings_with_reader(&mut conn, &logins, reader.as_ref()).await?;
     if findings.is_empty() {
         println!("grants: as the release means them");
         return Ok(ExitCode::SUCCESS);

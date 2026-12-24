@@ -116,7 +116,7 @@ Who **reads** what (SELECT):
 | webhook dispatcher | `event_log`, `event_log_head`, `transfers`, `intake`, `intake_answers`, `requester_grants`, and the webhooks' tables, sealed columns included |
 | public status route | the view `public_status` alone (0146, `REQ-ST-8`): a directed deposit's, its return's or refund's, and a withdrawal's or its refund mint's state, condition and coordinates, by bridge reference, with no column a requester supplied; the view reads the tables as its owner, so the role reads **no** table |
 | signer | `intents` (the signing intent and the core's order), `prepared_transactions`, `signatures`, and since 0049 `admitted_tokens` and `signed_transactions(id, intent_id)` (to compare the bytes it decodes with the core's order: the token an asset is paid in, a cancel's target) and `event_log(seq)` (the position of an alert it appends); nothing else |
-| operators | `admin_actions`, `event_log`, `pauses`, `transfer_status`, `manual_actions`, `manual_approvals`, `reviews`, `unassociated_arrivals`, `ledger_accounts`, `ledger_accounts_listed`, `book_quarantine`, `surplus_funding_addresses`, `reserve_evaluations`, `reserve_statements`, `reserve_statement_abandoned`, `reserve_statement_objects`, `reserve_readings` |
+| operators | `admin_actions`, `event_log`, `pauses`, `transfer_status`, `manual_actions`, `manual_approvals`, `reviews`, `unassociated_arrivals`, `ledger_accounts`, `ledger_accounts_listed`, `book_quarantine`, `surplus_funding_addresses`, `reserve_evaluations`, `reserve_statements`, `reserve_statement_abandoned`, `reserve_statement_objects`, `reserve_readings`, and the view `refused_deposits` (0157): of each refused deposit request, the coordinate it claimed (empty unless whole, on a declared network, with a block hash of exactly 32 bytes), the amount, the named error and the time, and nothing else (no `intake`, no `intake_answers`). A row says that a request naming the arrival was refused, not that the arrival itself was refused. `block_hash` is text the requester gave, and a 32-byte account written as hexadecimal looks the same, so the column is not free of accounts |
 | `bezent_service`, `bezent_endpoint` | nothing |
 
 Who may **call** what (EXECUTE; the functions that run as the owner are marked *definer*):
@@ -284,6 +284,14 @@ stop working as soon as it runs. As the migration owner, on the release's store:
    bezent-migrate --url-file /run/secrets/owner-db-url --check   # changes nothing; exit 3 pending, 4 diverged
    bezent-migrate --url-file /run/secrets/owner-db-url --login <each service and operator login>...
    ```
+
+   A deployment may declare one external login that only reads, as `[reader]` in the `--config` file
+   (`services/migrate/src/owner.rs`). The grants check then accepts `CONNECT` on the database, `USAGE` on one
+   schema, `SELECT` on the named views of it and `EXECUTE` on one function of it, by exact name and none with grant
+   option, and nothing else. It also reports that login if it is a superuser, can create roles or databases, can
+   replicate, bypasses row security, has no expiry date, owns anything, holds a grant elsewhere, or has any
+   membership but the owner's `ADMIN OPTION` on it. It does not judge what the views and the function give out. A
+   declared login that does not exist is reported in one line and is not a finding.
 
    The owner may be a superuser or, on a managed server that has none, a login with `CREATEROLE` and `CREATEDB`
    that owns the database (on AWS RDS, the master user: `rds_superuser` is not a superuser). From PostgreSQL 16 a

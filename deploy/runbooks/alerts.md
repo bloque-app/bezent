@@ -132,6 +132,8 @@ deployment):
 | `open_gaps` | above 0. If it holds on one block and the endpoint restarts in a loop, see "A one-block gap that never reads", below | `REQ-ST-6`, `REQ-OB-3` |
 | `oldest_nonfinal_transfer_age_seconds` | above the route's completion budget | `NFR-2` |
 | `unknown_legs_oldest_age_seconds` | above the route's deadline | `REQ-RV-1` |
+| `unsigned_work_age_seconds` (dimensions `Asset`, `Network`, `Direction`) | above 600 s: a transfer in `Source-Final` with no condition has waited that long for its signature, counted from the last time it was recorded there. Find out why nothing is being signed; nobody signs, retries or pays by hand because of it. Left out of the line, and named in `unknown`, when a time cannot be known (migration 0158) | `REQ-ST-6` |
+| `source_final_total_age_seconds` (dimensions `Asset`, `Network`, `Direction`) | above 3 600 s: a transfer has been in `Source-Final`, with or without a condition, for that long since it first got there. Read its condition and that condition's runbook; nobody signs, retries or pays by hand because of it. Unknown as above (migration 0158) | `REQ-ST-6` |
 | `unassociated_arrivals_oldest_age_seconds`, `reviews_oldest_age_seconds` | above one business day | `REQ-IN-6`, `REQ-RV-1` |
 | `undelivered_notifications_oldest_age_seconds`, `dead_notifications` | growing, above 0 | `REQ-ST-5` |
 | `fee_short_transfers` | above 0 | `CND-FeeShort` |
