@@ -22,10 +22,20 @@
 //! login = { vault = { path = "secret/bezent/migrate", field = "db_login" } }
 //! password = { vault = { path = "secret/bezent/migrate", field = "db_password" } }
 //! sslrootcert = "/etc/bezent/rds-ca.pem"
+//!
+//! # Optional: an external login that only reads. The grants check accepts exactly these grants of
+//! # it (`CONNECT` on the store's database, `USAGE` on the schema, `SELECT` on each view and
+//! # `EXECUTE` on the function, none with grant option) and looks at the login itself.
+//! [reader]
+//! login = "example_reader"
+//! schema = "example"
+//! views = ["alpha", "beta"]
+//! function = "summary(integer,text)"
 //! ```
 
 use std::path::Path;
 
+use bezent_store::grants::DeclaredReader;
 use bezent_vault::{Resolver, StoreSource, VaultConfig, Zeroizing};
 use serde::Deserialize;
 
@@ -41,6 +51,49 @@ pub struct OwnerConfig {
     pub logins: Vec<String>,
     /// The store, with the owner's login and password.
     pub store: StoreSource,
+    /// The external read-only login this deployment declares, if it has one.
+    #[serde(default)]
+    pub reader: Option<Reader>,
+}
+
+/// The `[reader]` table: the names of a [`DeclaredReader`].
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reader {
+    login: String,
+    schema: String,
+    views: Vec<String>,
+    function: String,
+}
+
+impl Reader {
+    /// The declaration the grants check reads.
+    pub fn declared(&self) -> DeclaredReader {
+        DeclaredReader {
+            login: self.login.clone(),
+            schema: self.schema.clone(),
+            views: self.views.clone(),
+            function: self.function.clone(),
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let names = [&self.login, &self.schema, &self.function];
+        if names
+            .into_iter()
+            .chain(&self.views)
+            .any(|n| n.trim().is_empty())
+        {
+            return Err("[reader] holds an empty name".to_owned());
+        }
+        if !self.function.ends_with(')') || !self.function.contains('(') {
+            return Err(
+                "[reader] function is written with its argument types: name() or name(text)"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl OwnerConfig {
@@ -63,6 +116,9 @@ impl OwnerConfig {
         self.store.check().map_err(|e| e.to_string())?;
         if self.logins.iter().any(|l| l.trim().is_empty()) {
             return Err("logins holds an empty name".to_owned());
+        }
+        if let Some(reader) = &self.reader {
+            reader.check()?;
         }
         if (self.store.login.is_vault() || self.store.password.is_vault()) && self.vault.is_none() {
             return Err("a secret is read from Vault but there is no [vault] table".to_owned());
@@ -114,6 +170,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_reader_is_optional_and_named_exactly() {
+        let reader = |function: &str, extra: &str| {
+            format!(
+                "{VAULT}{STORE}[reader]\nlogin = \"example_reader\"\nschema = \"example\"\n\
+                 views = [\"alpha\"]\nfunction = \"{function}\"\n{extra}"
+            )
+        };
+        let none = read("no-reader", &format!("{VAULT}{STORE}")).unwrap();
+        assert!(none.reader.is_none());
+        let some = read("reader", &reader("summary()", "")).unwrap();
+        assert_eq!(some.reader.unwrap().declared().views, ["alpha"]);
+        assert!(read("reader-no-types", &reader("summary", "")).is_err());
+        assert!(read("reader-empty", &reader(" ", "")).is_err());
+        assert!(read("reader-extra", &reader("summary()", "tables = []\n")).is_err());
     }
 
     #[test]
