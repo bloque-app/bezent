@@ -362,6 +362,9 @@ pub const MATRIX: &[(&str, &str, &[&str])] = &[
             "manual_actions",
             "manual_approvals",
             "pauses",
+            // Migration 0157: the refused deposit requests by the arrival each named; the view
+            // reads `intake` and `intake_answers`, which no operator does.
+            "refused_deposits",
             "reserve_evaluations",
             "reserve_readings",
             "reserve_statement_abandoned",
