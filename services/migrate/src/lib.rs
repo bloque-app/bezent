@@ -330,6 +330,7 @@ pub async fn catalogue_findings_with_reader(
             .await
             .map_err(read)?,
     );
+    found.extend(grants::stray_maintainers(&mut *conn).await.map_err(read)?);
     for role in ROLES {
         if grants::held(&mut *conn, role).await.map_err(read)? != grants::expected(role) {
             found.push(format!(

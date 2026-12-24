@@ -287,6 +287,70 @@ async fn req_ar_3_the_declared_grants_are_accepted_and_no_other_grant(pool: PgPo
     f.end().await;
 }
 
+/// `MAINTAIN` exists from PostgreSQL 17 on: `VACUUM`, `REINDEX`, `LOCK TABLE` and the like. The
+/// release gives it to nobody, the declared reader and the store's own roles included.
+#[sqlx::test]
+async fn req_ar_3_maintain_is_nobodys(pool: PgPool) {
+    let _roles = SERVER_ROLES.lock().await;
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    if version < 170_000 {
+        eprintln!("skipped: PostgreSQL {version} has no MAINTAIN privilege");
+        return;
+    }
+    let f = Fixture::new(pool, "maintain").await;
+    f.each_is_a_finding(&[
+        (
+            "GRANT MAINTAIN ON transfers TO migrate_test_reader",
+            "relation transfers: MAINTAIN to migrate_test_reader",
+            "REVOKE MAINTAIN ON transfers FROM migrate_test_reader",
+        ),
+        (
+            "GRANT MAINTAIN ON example.alpha TO migrate_test_reader",
+            "relation example.alpha: MAINTAIN to migrate_test_reader",
+            "REVOKE MAINTAIN ON example.alpha FROM migrate_test_reader",
+        ),
+        (
+            "GRANT MAINTAIN ON transfers TO PUBLIC",
+            "relation transfers: MAINTAIN to PUBLIC",
+            "REVOKE MAINTAIN ON transfers FROM PUBLIC",
+        ),
+        (
+            "GRANT MAINTAIN ON transfers TO bezent_ingress",
+            "bezent_ingress's privileges are not its rows of the grant matrix",
+            "REVOKE MAINTAIN ON transfers FROM bezent_ingress",
+        ),
+        (
+            "GRANT pg_maintain TO migrate_test_reader",
+            "migrate_test_reader is a member of pg_maintain",
+            "REVOKE pg_maintain FROM migrate_test_reader",
+        ),
+        (
+            "GRANT pg_maintain TO bezent_ingress",
+            "bezent_ingress is a member of pg_maintain",
+            "REVOKE pg_maintain FROM bezent_ingress",
+        ),
+        (
+            "CREATE ROLE rds_superuser_too; GRANT pg_maintain TO rds_superuser_too",
+            "rds_superuser_too is a member of pg_maintain",
+            "DROP ROLE rds_superuser_too",
+        ),
+    ])
+    .await;
+    // The administrators' role of a managed server is the one member accepted, by its exact name.
+    exec(
+        &f.pool,
+        "CREATE ROLE rds_superuser; GRANT pg_maintain TO rds_superuser WITH ADMIN OPTION",
+    )
+    .await;
+    let (code, text) = f.check(DECLARED).await;
+    exec(&f.pool, "DROP ROLE rds_superuser").await;
+    assert_eq!(code, Some(0), "{text}");
+    f.end().await;
+}
+
 #[sqlx::test]
 async fn req_ar_3_the_declared_reader_is_a_plain_login_that_expires(pool: PgPool) {
     let _roles = SERVER_ROLES.lock().await;

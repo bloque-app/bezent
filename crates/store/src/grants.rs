@@ -544,6 +544,9 @@ WITH rels AS (
       AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
 ), privs(p) AS (
     VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')
+    UNION ALL
+    -- PostgreSQL 17 on: VACUUM, REINDEX, LOCK TABLE and the like. An older server refuses the name.
+    SELECT 'MAINTAIN' WHERE current_setting('server_version_num')::int >= 170000
 ), held AS (
     SELECT p, relname AS obj FROM rels, privs WHERE has_table_privilege($1, rels.oid, p)
     UNION ALL
@@ -720,6 +723,25 @@ FROM reach r JOIN pg_roles u ON u.oid = r.member
 WHERE NOT (u.rolname = ANY ($1))
   AND NOT (u.rolcanlogin AND u.rolname = ANY ($2))
 ORDER BY 1";
+
+/// The one member of `pg_maintain` a server may have: the administrators' role a managed server
+/// (AWS RDS) comes with.
+pub const MANAGED_ADMIN: &str = "rds_superuser";
+
+/// Every member of `pg_maintain` but [`MANAGED_ADMIN`], as readable lines, sorted. The role holds
+/// `MAINTAIN` on every table (PostgreSQL 17 on) and its members show in no table's grants. None on
+/// an older server, which has no such role.
+pub async fn stray_maintainers(conn: &mut PgConnection) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT u.rolname::text || ' is a member of pg_maintain' \
+         FROM pg_auth_members m \
+         JOIN pg_roles g ON g.oid = m.roleid JOIN pg_roles u ON u.oid = m.member \
+         WHERE g.rolname = 'pg_maintain' AND u.rolname <> $1 ORDER BY 1",
+    )
+    .bind(MANAGED_ADMIN)
+    .fetch_all(conn)
+    .await
+}
 
 /// The functions of the schema that PUBLIC may call and that run with the caller's privileges,
 /// trigger functions aside (they cannot be called but by their trigger), sorted; the store test asserts they are [`PUBLIC_FUNCTIONS`]. A `SECURITY DEFINER` function

@@ -99,13 +99,18 @@ jobs:
   # must run as a CREATEROLE login that owns the database. On PostgreSQL 16 a role that makes a role
   # is made a member of it; this job runs the whole chain as such an owner on a server of its own
   # (no store role exists yet, so the owner creates them all) and compares the result with a
-  # superuser's run of the same release.
+  # superuser's run of the same release. On the oldest major supported and on a recent one, which has
+  # one more privilege (MAINTAIN).
   migrate-createrole-owner:
-    name: migrations as a CREATEROLE owner (PostgreSQL 16)
+    name: migrations as a CREATEROLE owner (PostgreSQL ${{ matrix.postgres }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [16, 18]
     services:
       postgres:
-        image: postgres:16
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_PASSWORD: postgres
         ports:
